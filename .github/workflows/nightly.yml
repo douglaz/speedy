@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   check-changes:
     name: Check for recent changes
@@ -17,8 +20,9 @@ jobs:
       should_run: ${{ steps.check.outputs.should_run }}
     
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       
       - name: Check for commits in last 24 hours
@@ -70,11 +74,14 @@ jobs:
             archive-ext: zip
     
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: nightly
           targets: ${{ matrix.target.rust-target }}
       
       - name: Install musl tools (Linux)
@@ -82,7 +89,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       
       - name: Cache Cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -114,7 +121,7 @@ jobs:
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.target.artifact-name }}.zip
       
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target.artifact-name }}
           path: ${{ matrix.target.artifact-name }}.${{ matrix.target.archive-ext }}
@@ -128,10 +135,10 @@ jobs:
       contents: write
     
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       
       - name: Download all artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
       
