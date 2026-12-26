@@ -21,8 +21,8 @@
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-use crate::FFmpegCommand;
 use crate::ffmpeg_wrapper::{absolutize, is_mp4_family, tool};
+use crate::{FFmpegCommand, RateControl};
 
 /// Tunables for the two `vidstab` passes.
 #[derive(Debug, Clone, Copy)]
@@ -46,12 +46,11 @@ impl Default for VidstabParams {
 }
 
 /// Encoder settings for the stabilized output, mirrored from the requested
-/// final encode so `--bitrate`/`--threads` are honored.
+/// final encode so `--quality`/`--bitrate`/`--threads` are honored.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodeOpts<'a> {
     pub codec: &'a str,
-    pub quality: u8,
-    pub bitrate: Option<u32>,
+    pub rate: Option<RateControl>,
     pub threads: Option<usize>,
 }
 
@@ -177,14 +176,11 @@ pub fn transform(
         let mut cmd = FFmpegCommand::new(&input_abs, &output_abs)
             .video_filter(&vf)
             .video_codec(enc.codec)
-            .quality(enc.quality)
+            .rate_control(enc.rate)
             .video_only()
             .overwrite();
         if let Some(dir) = work_dir(trf) {
             cmd = cmd.current_dir(dir);
-        }
-        if let Some(bitrate) = enc.bitrate {
-            cmd = cmd.bitrate(bitrate);
         }
         if let Some(threads) = enc.threads {
             cmd = cmd.threads(threads);

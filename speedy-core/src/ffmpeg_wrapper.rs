@@ -17,6 +17,30 @@ pub(crate) fn tool(program: &str) -> Command {
     command
 }
 
+/// How the encoder is told to spend bits. One or the other: with both, x264 and
+/// x265 ignore the bitrate, and VP9 and AV1 only cap the quality with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateControl {
+    /// Constant quality (`-crf`).
+    Crf(u8),
+    /// Average bitrate in Mbps (`-b:v`).
+    Bitrate(u32),
+}
+
+impl RateControl {
+    /// Whether to send this to `codec`. `-crf` only goes to encoders measured to
+    /// act on it; others ignore it (ProRes, rav1e, the hardware ones).
+    pub(crate) fn suits(self, codec: &str) -> bool {
+        match self {
+            Self::Crf(_) => matches!(
+                codec,
+                "libx264" | "libx265" | "libvpx-vp9" | "libaom-av1" | "libsvtav1"
+            ),
+            // FFmpeg reads `-b:v 0` as unset.
+            Self::Bitrate(mbps) => mbps != 0 && !matches!(codec, "prores_ks" | "copy"),
+        }
+    }
+}
 /// FFmpeg command builder with fluent interface
 #[derive(Debug, Clone)]
 pub struct FFmpegCommand {
@@ -26,8 +50,7 @@ pub struct FFmpegCommand {
     audio_filters: Vec<String>,
     video_codec: Option<String>,
     audio_codec: Option<String>,
-    bitrate: Option<u32>,
-    quality: Option<u8>,
+    rate: Option<RateControl>,
     preset: Option<String>,
     threads: Option<usize>,
     overwrite: bool,
@@ -73,8 +96,7 @@ impl FFmpegCommand {
             audio_filters: Vec::new(),
             video_codec: None,
             audio_codec: None,
-            bitrate: None,
-            quality: None,
+            rate: None,
             preset: None,
             threads: None,
             overwrite: false,
@@ -162,16 +184,16 @@ impl FFmpegCommand {
         self
     }
 
-    /// Set video bitrate in Mbps
-    pub fn bitrate(mut self, mbps: u32) -> Self {
-        self.bitrate = Some(mbps);
+    /// Set the rate control; `None` leaves it to the encoder.
+    pub fn rate_control(mut self, rate: Option<RateControl>) -> Self {
+        self.rate = rate;
         self
     }
 
-    /// Set quality (CRF value, 0-51 for x264/x265)
-    pub fn quality(mut self, crf: u8) -> Self {
-        self.quality = Some(crf);
-        self
+    /// Set quality (CRF value, 0-51 for x264/x265). Replaces a bitrate set
+    /// earlier.
+    pub fn quality(self, crf: u8) -> Self {
+        self.rate_control(Some(RateControl::Crf(crf)))
     }
 
     /// Set encoding preset (ultrafast, fast, medium, slow, veryslow)
@@ -607,13 +629,14 @@ impl FFmpegCommand {
             cmd.args(["-c:a", codec]);
         }
 
-        // Quality settings
-        if let Some(crf) = self.quality {
-            cmd.args(["-crf", &crf.to_string()]);
-        }
-
-        if let Some(bitrate) = self.bitrate {
-            cmd.args(["-b:v", &format!("{}M", bitrate)]);
+        match self.rate {
+            Some(RateControl::Crf(crf)) => {
+                cmd.args(["-crf", &crf.to_string()]);
+            }
+            Some(RateControl::Bitrate(mbps)) => {
+                cmd.args(["-b:v", &format!("{mbps}M")]);
+            }
+            None => {}
         }
 
         if let Some(ref preset) = self.preset {

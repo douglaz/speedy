@@ -209,3 +209,29 @@ fn ffmpeg_never_reads_our_standard_input() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn no_pass_gets_both_rate_controls() -> Result<()> {
+    let dir = clips()?;
+    let dir = dir.path();
+    for args in [
+        &["-i", "a.mp4", "-o", "out.mp4"][..],
+        &["-i", "a.mp4", "-o", "out.mp4", "--stabilize"],
+        &["-i", "a.mp4", "b.mp4", "-o", "out.mp4", "--stabilize"],
+    ] {
+        let _ = std::fs::remove_file(dir.join("log"));
+        let log = format!("echo \"$*\" >>'{dir}/log'", dir = dir.display());
+        let run = hooked(dir, &log)?
+            .args(args)
+            .args(["--bitrate", "1"])
+            .output()?;
+        assert!(run.status.success(), "{args:?}: {log}", log = stderr(&run));
+        let log = std::fs::read_to_string(dir.join("log"))?;
+        assert!(log.contains("-b:v 1M"), "{args:?}: {log}");
+        for pass in log.lines() {
+            assert!(!(pass.contains("-crf") && pass.contains("-b:v")), "{pass}");
+        }
+    }
+    Ok(())
+}

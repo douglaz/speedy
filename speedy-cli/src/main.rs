@@ -91,12 +91,13 @@ struct Args {
     #[arg(long, default_value = "h264")]
     codec: String,
 
-    /// Video bitrate in Mbps
+    /// Average video bitrate in Mbps, instead of a constant --quality
     #[arg(short, long)]
     bitrate: Option<u32>,
 
-    /// Output video quality (0-51, lower is better; HDR output defaults to 18)
-    #[arg(short, long, default_value = "23")]
+    /// Constant output quality (CRF 0-51, lower is better; HDR output defaults
+    /// to 18). Cannot be combined with --bitrate; ProRes takes neither
+    #[arg(short, long, default_value = "23", conflicts_with = "bitrate")]
     quality: u8,
 
     /// Enable hardware acceleration if available
@@ -844,8 +845,6 @@ mod tests {
                     "yuv420p",
                     "-crf",
                     "18",
-                    "-b:v",
-                    "16M",
                 ],
                 &TAIL_MP4,
             ),
@@ -906,8 +905,6 @@ mod tests {
             "yuv420p10le",
             "-flags",
             "+cgop",
-            "-crf",
-            "18",
             "-b:v",
             "8M",
             "-threads",
@@ -917,8 +914,6 @@ mod tests {
             &[
                 "--codec",
                 "h265",
-                "--quality",
-                "18",
                 "--scale",
                 "1280:-1",
                 "--denoise",
@@ -967,8 +962,6 @@ mod tests {
                 "prores_ks",
                 "-pix_fmt",
                 "yuv422p10le",
-                "-crf",
-                "23",
                 "-map_metadata",
                 "0",
                 "-movflags",
@@ -1010,6 +1003,83 @@ mod tests {
             ),
             true,
         )
+    }
+
+    #[test]
+    fn one_rate_control_the_requested_one() -> Result<()> {
+        // Flags, then the only rate option in the command.
+        for (flags, expected) in [
+            (&[][..], Some(("-crf", "23"))),
+            (&["--quality", "20"], Some(("-crf", "20"))),
+            (&["--bitrate", "40"], Some(("-b:v", "40M"))),
+            (&["--preset", "youtube"], Some(("-crf", "18"))),
+            (&["--preset", "instagram"], Some(("-crf", "20"))),
+            (&["--preset", "tiktok"], Some(("-crf", "23"))),
+            // An explicit flag beats the preset, whichever mode that uses.
+            (
+                &["--preset", "youtube", "--quality", "30"],
+                Some(("-crf", "30")),
+            ),
+            (
+                &["--preset", "youtube", "--bitrate", "8"],
+                Some(("-b:v", "8M")),
+            ),
+            (
+                &["--preset", "gopro", "--bitrate", "8"],
+                Some(("-b:v", "8M")),
+            ),
+            (
+                &["--codec", "libsvtav1", "--quality", "30"],
+                Some(("-crf", "30")),
+            ),
+            (
+                &["--codec", "h264_nvenc", "--bitrate", "8"],
+                Some(("-b:v", "8M")),
+            ),
+            // A default the encoder would ignore is left out.
+            (&["--codec", "h264_nvenc"], None),
+            (&["--codec", "copy"], None),
+            (&["--preset", "cinema4k"], None),
+        ] {
+            let (args, _) = plan(&with(&SINGLE, flags))?;
+            let rates: Vec<_> = ["-crf", "-b:v"]
+                .into_iter()
+                .filter_map(|flag| Some((flag, value_after(&args, flag)?)))
+                .collect();
+            assert_eq!(rates, Vec::from_iter(expected), "{flags:?}");
+        }
+        for (flags, message) in [
+            (
+                &["--quality", "20", "--bitrate", "8"][..],
+                "cannot be used with",
+            ),
+            (
+                &["--codec", "copy", "--bitrate", "8"],
+                "--bitrate has no effect",
+            ),
+            (
+                &["--codec", "prores", "--bitrate", "8"],
+                "--bitrate has no effect",
+            ),
+            (
+                &["--codec", "prores", "--quality", "8"],
+                "--quality is not supported",
+            ),
+            (
+                &["--codec", "h264_nvenc", "--quality", "8"],
+                "--quality is not supported",
+            ),
+            (&["--bitrate", "0"], "--bitrate must be at least 1"),
+        ] {
+            let error = error_of(&with(&SINGLE, flags));
+            assert!(error.contains(message), "{flags:?}: {error}");
+        }
+        // Library callers do not go through the command line parser.
+        let both = VideoProcessor::new("in.mp4", "out.mp4")
+            .quality(20)
+            .bitrate(8);
+        assert!(both.validate().is_err());
+        Ok(())
     }
 
     // ---- Output colour default.
@@ -1079,14 +1149,14 @@ mod tests {
         formats
     }
 
-    fn assert_hdr_encode(args: &[String], crf: &str) {
+    fn assert_hdr_encode<'a>(args: &[String], crf: impl Into<Option<&'a str>>) {
         assert_eq!(value_after(args, "-c:v"), Some("libx265"), "{args:?}");
         assert_eq!(
             value_after(args, "-pix_fmt"),
             Some("yuv420p10le"),
             "{args:?}"
         );
-        assert_eq!(value_after(args, "-crf"), Some(crf), "{args:?}");
+        assert_eq!(value_after(args, "-crf"), crf.into(), "{args:?}");
         assert_eq!(value_after(args, "-color_primaries"), Some("bt2020"));
         assert_eq!(value_after(args, "-color_trc"), Some("arib-std-b67"));
         assert_eq!(value_after(args, "-colorspace"), Some("bt2020nc"));
@@ -1418,7 +1488,7 @@ mod tests {
                 ],
             ),
         ))?;
-        assert_hdr_encode(&args, "18");
+        assert_hdr_encode(&args, None);
         assert_eq!(value_after(&args, "-b:v"), Some("40M"));
         assert_eq!(value_after(&args, "-threads"), Some("8"));
         Ok(())

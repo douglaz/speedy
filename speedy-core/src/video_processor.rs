@@ -6,8 +6,8 @@ use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{absolutize, tool};
 use crate::stabilize::{self, VidstabParams};
 use crate::{
-    ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, VideoInfo, WorkingColor,
-    check_ffmpeg, get_video_info,
+    ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, RateControl, VideoInfo,
+    WorkingColor, check_ffmpeg, get_video_info,
 };
 
 // Type alias for color balance values (shadows RGB, midtones RGB, highlights RGB)
@@ -56,9 +56,12 @@ pub struct VideoProcessor {
     /// `None` picks the default for the output colour (libx264 for Rec.709,
     /// libx265 for HDR).
     codec: Option<String>,
+    /// Asked for explicitly; at most one of the two may be set.
     bitrate: Option<u32>,
-    /// `None` picks the default for the output colour.
     quality: Option<u8>,
+    /// Used when neither is set. `None` picks the default CRF for the output
+    /// colour.
+    preset_rate: Option<RateControl>,
     contrast: f32,
     saturation: f32,
     color: ColorPipeline,
@@ -111,6 +114,7 @@ impl VideoProcessor {
             codec: None,
             bitrate: None,
             quality: None,
+            preset_rate: None,
             contrast: 1.0,
             saturation: 1.0,
             color: ColorPipeline::default(),
@@ -179,11 +183,15 @@ impl VideoProcessor {
         self
     }
 
+    /// Average bitrate in Mbps, instead of a constant quality. Overrides a
+    /// preset; refused together with [`quality`](Self::quality).
     pub fn bitrate(mut self, mbps: u32) -> Self {
         self.bitrate = Some(mbps);
         self
     }
 
+    /// Constant quality (CRF). Overrides a preset; refused together with
+    /// [`bitrate`](Self::bitrate).
     pub fn quality(mut self, crf: u8) -> Self {
         self.quality = Some(crf);
         self
@@ -247,6 +255,11 @@ impl VideoProcessor {
         self
     }
 
+    pub(crate) fn preset_rate(mut self, rate: RateControl) -> Self {
+        self.preset_rate = Some(rate);
+        self
+    }
+
     fn effective_codec(&self) -> &str {
         match &self.codec {
             Some(codec) => codec,
@@ -255,12 +268,34 @@ impl VideoProcessor {
         }
     }
 
-    fn effective_quality(&self) -> u8 {
-        self.quality.unwrap_or(if self.color.is_hdr() {
+    /// The one rate control of this run: the explicit one, else the preset's,
+    /// else the default CRF. An explicit one the encoder would not act on is
+    /// refused; a default is left out (`None`).
+    fn effective_rate(&self) -> Result<Option<RateControl>> {
+        let requested = match (self.quality, self.bitrate) {
+            (Some(_), Some(_)) => bail!(
+                "--quality and --bitrate cannot be combined: choose a constant quality or an average bitrate"
+            ),
+            (Some(crf), None) => Some(RateControl::Crf(crf)),
+            (None, Some(mbps)) => Some(RateControl::Bitrate(mbps)),
+            (None, None) => None,
+        };
+        let default = RateControl::Crf(if self.color.is_hdr() {
             HDR_DEFAULT_QUALITY
         } else {
             SDR_DEFAULT_QUALITY
-        })
+        });
+        let codec = self.effective_codec();
+        let rate = requested.or(self.preset_rate).unwrap_or(default);
+        if rate.suits(codec) {
+            return Ok(Some(rate));
+        }
+        match requested {
+            Some(RateControl::Crf(_)) => bail!("--quality is not supported with codec {codec}"),
+            Some(RateControl::Bitrate(0)) => bail!("--bitrate must be at least 1"),
+            Some(RateControl::Bitrate(_)) => bail!("--bitrate has no effect with codec {codec}"),
+            None => Ok(None),
+        }
     }
 
     /// Check the configuration without touching any file or running ffmpeg.
@@ -282,6 +317,7 @@ impl VideoProcessor {
             if let Some(spec) = &self.selective_color {
                 validate_selective_color(spec)?;
             }
+            self.effective_rate()?;
             return Ok(());
         }
 
@@ -333,6 +369,7 @@ impl VideoProcessor {
             }
             bail!("HDR output requires HEVC Main 10 (--codec h265); {codec} cannot carry it");
         }
+        self.effective_rate()?;
 
         if let Some(stops) = self.exposure {
             ensure!(
@@ -658,7 +695,7 @@ impl VideoProcessor {
             FFmpegCommand::new(&abs_inputs[0], &abs_output)
         }
         .video_codec(self.effective_codec())
-        .quality(self.effective_quality())
+        .rate_control(self.effective_rate()?)
         .overwrite()
         .preserve_metadata();
 
@@ -666,11 +703,6 @@ impl VideoProcessor {
             cmd = cmd
                 .concat_normalize(width, height, &probed.stitch_fps)
                 .total_duration(total);
-        }
-
-        // Set bitrate if specified
-        if let Some(bitrate) = self.bitrate {
-            cmd = cmd.bitrate(bitrate);
         }
 
         // Set threads if specified
@@ -932,16 +964,20 @@ impl VideoProcessor {
             params.smoothing = smoothing;
         }
         let target_fps = self.resolve_target_fps(&infos[0])?;
-        // Final-encode settings, mirrored so --bitrate/--threads are honored.
+        // Final-encode settings, mirrored so --quality/--bitrate/--threads
+        // are honored.
         let enc = stabilize::EncodeOpts {
             codec: self.effective_codec(),
-            quality: self.effective_quality(),
-            bitrate: self.bitrate,
+            rate: self.effective_rate()?,
             threads: self.threads,
         };
         // High-quality intermediates so the extra encode generation before the
         // warp does not visibly degrade the grade.
-        let inter_q = enc.quality.min(16);
+        let inter_crf = match enc.rate {
+            Some(RateControl::Crf(crf)) => crf.min(16),
+            _ => 16,
+        };
+        let inter_rate = Some(RateControl::Crf(inter_crf)).filter(|rate| rate.suits(enc.codec));
 
         // Freshly created with a random name, so no other user can plant links
         // in it, and private, as it holds the footage. Removed on drop.
@@ -972,7 +1008,7 @@ impl VideoProcessor {
             let graded = tmp.path().join(format!("graded_{i}.mkv"));
             let mut cmd = FFmpegCommand::new(absolutize(clip), &graded)
                 .video_codec(enc.codec)
-                .quality(inter_q)
+                .rate_control(inter_rate)
                 .video_only()
                 .overwrite();
             if let Some(((width, height), fps)) = &stitch {
