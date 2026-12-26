@@ -460,11 +460,12 @@ fn sound_stays_in_sync_when_the_first_pictures_are_unusable() -> Result<()> {
             "-v error -f lavfi -i {picture} -f lavfi -i {sound} -c:v libx264 -g 30 -sc_threshold 0 -threads:v 1 -c:a mp2 all.ts"
         ),
     )?;
-    // Drop the first keyframe: the next one is a second later.
+    // Drop the first keyframe: the next one is a second later. The first packet
+    // left is not the first to be shown.
     for rest in ["cut.ts", "-an silent.ts", "-bsf:a noise=drop=1 empty.mkv"] {
         ffmpeg(
             dir,
-            &format!("-v error -copyts -i all.ts -c copy -bsf:v noise=drop='lt(n,6)' {rest}"),
+            &format!("-v error -copyts -i all.ts -c copy -bsf:v noise=drop='lt(n,5)' {rest}"),
         )?;
     }
     for (inputs, speed) in [(&["cut.ts"][..], "2"), (&["cut.ts", "cut.ts"], "1")] {

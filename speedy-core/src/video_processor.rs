@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{
     StitchAudio, absolutize, capture, ensure_not_interrupted, first_picture, first_sound, tool,
-    video_duration_from_packets,
+    video_span_from_packets,
 };
 use crate::stabilize::{self, VidstabParams};
 use crate::{
@@ -719,7 +719,10 @@ impl VideoProcessor {
                 None => {
                     let fps = probe_video_fps(path, info.fps);
                     let frame_duration = fps_string_value(&fps).map_or(0.0, f64::recip);
-                    video_duration_from_packets(path, frame_duration)?
+                    let (start, duration) = video_span_from_packets(path, frame_duration)?;
+                    // The reported start can be later than the earliest packet.
+                    info.video_start = Some(start);
+                    duration
                 }
             };
             let picture = first_picture(path).with_context(|| {

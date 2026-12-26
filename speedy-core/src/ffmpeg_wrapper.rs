@@ -1123,9 +1123,9 @@ fn first_timestamp(path: &Path, options: &[&str]) -> Result<f64> {
     Ok(pts / time_base)
 }
 
-/// Find the picture's span when the container provides no stream duration.
-/// Read packet timestamps without decoding video.
-pub(crate) fn video_duration_from_packets(path: &Path, frame_duration: f64) -> Result<f64> {
+/// Find the start and the length of the picture when the container provides no
+/// stream duration. Read packet timestamps without decoding video.
+pub(crate) fn video_span_from_packets(path: &Path, frame_duration: f64) -> Result<(f64, f64)> {
     let output = capture(
         tool("ffprobe")
             .args([
@@ -1163,7 +1163,7 @@ pub(crate) fn video_duration_from_packets(path: &Path, frame_duration: f64) -> R
         "Could not determine the picture duration for {path}",
         path = path.display()
     );
-    Ok(duration)
+    Ok((first, duration))
 }
 
 #[derive(Debug, Clone)]
