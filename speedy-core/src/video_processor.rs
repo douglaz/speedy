@@ -312,6 +312,9 @@ impl VideoProcessor {
             return Ok(Some(rate));
         }
         match requested {
+            Some(RateControl::Crf(0)) if codec == "libsvtav1" => {
+                bail!("--quality must be at least 1 with codec {codec}")
+            }
             Some(RateControl::Crf(_)) => bail!("--quality is not supported with codec {codec}"),
             Some(RateControl::Bitrate(0)) => bail!("--bitrate must be at least 1"),
             Some(RateControl::Bitrate(_)) => bail!("--bitrate has no effect with codec {codec}"),

@@ -68,12 +68,15 @@ impl RateControl {
     /// act on it; others ignore it (ProRes, rav1e, the hardware ones).
     pub(crate) fn suits(self, codec: &str) -> bool {
         match self {
+            // FFmpeg only hands SVT-AV1 a CRF above 0; 0 means its default.
+            Self::Crf(0) if codec == "libsvtav1" => false,
             Self::Crf(_) => matches!(
                 codec,
                 "libx264" | "libx265" | "libvpx-vp9" | "libaom-av1" | "libsvtav1"
             ),
-            // FFmpeg reads `-b:v 0` as unset.
-            Self::Bitrate(mbps) => mbps != 0 && !matches!(codec, "prores_ks" | "copy"),
+            // FFmpeg reads `-b:v 0` as unset. Every ProRes encoder (prores,
+            // prores_aw, prores_ks, ...) takes its bit budget from the profile.
+            Self::Bitrate(mbps) => mbps != 0 && codec != "copy" && !codec.starts_with("prores"),
         }
     }
 }

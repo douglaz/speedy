@@ -1111,6 +1111,27 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn bitrate_is_refused_for_every_prores_encoder() {
+        for codec in ["prores", "prores_aw", "prores_ks"] {
+            let error = error_of(&with(&SINGLE, &["--codec", codec, "--bitrate", "8"]));
+            assert!(error.contains("--bitrate has no effect"), "{error}");
+            let error = error_of(&with(&SINGLE, &["--codec", codec, "--quality", "8"]));
+            assert!(error.contains("--quality is not supported"), "{error}");
+        }
+    }
+
+    #[test]
+    fn quality_zero_is_refused_for_svt_av1_only() -> Result<()> {
+        let error = error_of(&with(&SINGLE, &["--codec", "libsvtav1", "--quality", "0"]));
+        assert!(error.contains("--quality must be at least 1"), "{error}");
+        for (codec, quality) in [("libsvtav1", "1"), ("libaom-av1", "0"), ("libx264", "0")] {
+            let (args, _) = plan(&with(&SINGLE, &["--codec", codec, "--quality", quality]))?;
+            assert_eq!(value_after(&args, "-crf"), Some(quality), "{codec}");
+        }
+        Ok(())
+    }
+
     // ---- Output colour default.
 
     #[test]
