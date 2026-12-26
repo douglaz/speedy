@@ -77,6 +77,7 @@ fn flashes(dir: &Path, name: &str) -> Result<Vec<f64>> {
         &[
             "-v",
             "error",
+            "-copyts",
             "-i",
             name,
             "-an",
@@ -100,6 +101,7 @@ fn samples(dir: &Path, name: &str) -> Result<Vec<i16>> {
         &[
             "-v",
             "error",
+            "-copyts",
             "-i",
             name,
             "-vn",
@@ -246,7 +248,10 @@ fn audio_tracks(dir: &Path, name: &str) -> Result<String> {
             name,
         ],
     )?;
-    Ok(String::from_utf8(track)?.trim().to_string())
+    // Before 9.1 ffprobe prints the streams of MPEG-TS twice, with a gap between.
+    let tracks = String::from_utf8(track)?;
+    let once = tracks.split("\n\n").next().unwrap_or_default();
+    Ok(once.trim().to_string())
 }
 
 fn assert_quiet(sound: &[i16], from: f64, to: f64) {
@@ -382,11 +387,17 @@ fn stabilized_stitch_of_many_uneven_clips_does_not_drift() -> Result<()> {
 fn sound_leaves_the_stabilized_picture_as_it_is() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
-    let tone = "-f lavfi -i sine=f=600:r=48000:d=0.5";
+    let tone = "-itsoffset 0.25 -f lavfi -i sine=f=600:r=48000:d=0.5,adelay=800";
     clip(dir, "sound.mov", 0.8, &words(tone))?;
     ffmpeg(dir, "-v error -i sound.mov -an -c copy silent.mov")?;
-    // MXF ends the picture with the sound.
-    for (extension, codec) in [("mp4", "h264"), ("mkv", "h264"), ("mxf", "prores")] {
+    for (extension, codec) in [
+        ("mp4", "h264"),
+        ("mkv", "h264"),
+        // It ends the picture with the sound.
+        ("mxf", "prores"),
+        // Before 9.1 ffprobe prints its frame count twice.
+        ("ts", "h264"),
+    ] {
         let mut packets = Vec::new();
         for (input, tracks) in [("sound.mov", "48000,1"), ("silent.mov", "")] {
             let out = format!("{input}.{extension}");
@@ -396,6 +407,11 @@ fn sound_leaves_the_stabilized_picture_as_it_is() -> Result<()> {
             let list = format!("-v error -copyts -i {out} -an -c copy -f framemd5 -");
             packets.push(String::from_utf8(ffmpeg(dir, &list)?)?);
         }
+        let out = format!("sound.mov.{extension}");
+        let (flash, sound) = (flashes(dir, &out)?, samples(dir, &out)?);
+        assert_sync(&flash, &sound, 1);
+        // B-frames can delay the picture by two frames, which is more than this.
+        assert_quiet(&sound, 0.0, flash[0] - 0.02);
         assert_eq!(packets[0], packets[1], "{extension}");
         assert_eq!(
             packets[0].lines().filter(|l| !l.starts_with('#')).count(),

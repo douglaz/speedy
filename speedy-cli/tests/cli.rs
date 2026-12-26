@@ -416,6 +416,22 @@ fn an_interrupt_while_sound_is_added_leaves_the_output_alone() -> Result<()> {
     assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"], "sound.mp4", &ENDS[1..])
 }
 
+#[cfg(unix)]
+#[test]
+fn a_picture_that_cannot_be_checked_is_not_replaced() -> Result<()> {
+    let dir = clips()?;
+    // The count of the frames fails as soon as there is a file with sound.
+    let hook = r#"case "$*" in *count_packets*) [ -e "${last%/*}/sound.mp4" ] && exit 1;; esac"#;
+    let run = hooked(dir.path(), hook)?
+        .args(["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])
+        .output()?;
+    let log = stderr(&run);
+    assert!(run.status.success(), "{log}");
+    assert!(log.contains("did not stay complete"), "{log}");
+    assert!(!speedy_core::get_video_info(dir.path().join("out.mp4"))?.has_audio);
+    Ok(())
+}
+
 /// In a directory that others may write to, they could swap a file there for a
 /// link before FFmpeg opens it.
 #[cfg(unix)]

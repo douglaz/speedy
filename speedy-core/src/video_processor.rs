@@ -1265,8 +1265,9 @@ impl VideoProcessor {
         }
         add_sound(picture, &clips, self.speed_multiplier, &with_sound)?;
         // Some formats end the picture with the sound.
+        let frames = stabilize::frame_count(&with_sound);
         ensure!(
-            stabilize::frame_count(&with_sound) == stabilize::frame_count(picture),
+            frames.is_some() && frames == stabilize::frame_count(picture),
             "the picture did not stay complete"
         );
         std::fs::rename(&with_sound, picture)?;
