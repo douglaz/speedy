@@ -163,13 +163,21 @@ theorem rust_bitrate_is_ignored (e : Enc) (quality : Option Nat) (b : Nat) :
   rw [active_rustOpts, active_rustOpts]
   rfl
 
-/-- No encoder is ever asked for an average bitrate, whatever the user passes. -/
+/-- No encoder in the modelled table (`family`) is ever asked for a plain average bitrate, whatever
+the user passes. `VideoProcessor::codec` (`video_processor.rs:167-180`) passes any name it does not
+know straight through, hardware encoders such as `h264_nvenc` included. Those were not measured, and
+this says nothing about them. -/
 theorem rust_never_average_bitrate (f : Family) (e : Enc) (quality bitrate : Option Nat)
     (v : String) :
     effect f (rustOpts e quality bitrate) ≠ .averageBitrate v := by
   unfold effect value
   rw [active_rustOpts]
   cases f <;> cases bitrate <;> simp [rustRate, crfOpt, bitrateOpt]
+
+/-- Hardware encoders are outside the table, so no theorem about `effect` reaches them. -/
+theorem hardware_encoders_are_unmeasured :
+    ["h264_nvenc", "hevc_nvenc", "hevc_vaapi", "h264_videotoolbox"].map family =
+      [none, none, none, none] := by decide
 
 /-- `--bitrate 40` with nothing else. -/
 theorem rust_bitrate_40_gives_crf_23 :
@@ -202,8 +210,9 @@ def choose (r : Request) (preset : Option Mode) (hdr : Bool) : Option Mode :=
   | none, some b => some (.bitrate b)
   | none, none => some (preset.getD (.crf (if hdr then 18 else 23)))
 
-/-- Whether the encoder acts on the mode. `-b:v 0M` counts as no bitrate at all. An encoder that is
-not in the table gets no `-crf`. -/
+/-- Whether the mode is sent to the encoder. In the table, that is whether the encoder acts on it.
+`-b:v 0M` counts as no bitrate at all. An encoder that is not in the table gets no `-crf`, but does
+get `-b:v`, unmeasured. -/
 def takes (codec : String) : Mode → Bool
   | .crf _ => family codec == some .crfWins || family codec == some .capped
   | .bitrate b => b != 0 && family codec != some .neither && codec != "copy"
@@ -267,8 +276,9 @@ theorem v2_rate_matches_request {e : Enc} {r : Request} {preset : Option Mode} {
       exact ⟨fun _ h => (nomatch h), fun q hq => (by cases hq; rfl)⟩
     · cases h
 
-/-- And the encoder acts on it: `--bitrate` really gives an average bitrate, `--quality` a constant
-quality. -/
+/-- And an encoder in the modelled table (`hf`) acts on it: `--bitrate` really gives an average
+bitrate, `--quality` a constant quality. For any other encoder `takes` refuses `--quality` and
+passes `--bitrate` on, with an effect that was not measured. -/
 theorem v2_encoder_obeys_request {e : Enc} {r : Request} {preset : Option Mode} {rate : List Opt}
     {f : Family} (hf : family e.codec = some f) (h : v2Rate e.codec r preset e.hdr = some rate) :
     (∀ b, r.bitrate = some b →
@@ -307,7 +317,8 @@ theorem v2_encoder_obeys_request {e : Enc} {r : Request} {preset : Option Mode} 
     rw [hm.2 q hq]
     cases f <;> first | rfl | contradiction
 
-/-- What is refused: both flags at once, or a flag the encoder cannot act on. Nothing else. -/
+/-- What is refused: both flags at once, or a flag that `takes` rules out for the encoder. Nothing
+else. -/
 theorem v2_refusal_iff (codec : String) (r : Request) (preset : Option Mode) (hdr : Bool) :
     v2Rate codec r preset hdr = none ↔
       (r.quality.isSome ∧ r.bitrate.isSome) ∨

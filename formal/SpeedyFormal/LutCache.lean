@@ -8,6 +8,12 @@ Models, at `5630049`, `user_cache_dir` and `embedded_lut`
 back by FFmpeg's `lut3d` (`:845-855`).
 
 The section "Target" is a requirement for the v2 pass. It describes no existing Rust code.
+
+**Assumed, not proved:** the path of the temp directory keeps leading to the same directory. The
+theorems start at the inode `t` that `TMPDIR` led to, and FFmpeg's walk is modelled from there. If
+another user can rename or replace `TMPDIR` itself or a directory above it, they can put their own
+tree in its place, whatever the mode of `t`. Every directory above `t` has to be `Guarded` too, as
+`/` is for `/tmp`, and a symlink on the way has to belong to a trusted user.
 -/
 
 namespace Speedy.LutCache
@@ -44,7 +50,8 @@ theorem rust_cache_is_shared_tmp_iff (xdg home appdata : Option String) :
 
 /-- `embedded_lut` once `speedy/luts` exists under the cache directory `c`; `create_dir_all` accepts
 it, whoever made it. `tmp` is `<name>.<pid>.tmp`. Returns whether a path to the LUT was handed on.
-(If `speedy/luts` does not exist, the real code creates it; the model stops there.) -/
+(If `speedy/luts` does not exist, the real code creates it; the model stops there. It also leaves
+out a directory under the final name, over which the real rename fails.) -/
 def rustEmbeddedLut (me : Nat) (w : Fs) (n c : Nat) (name tmp : String) (lut : Bytes) : Fs × Bool :=
   if readFile w c ["speedy", "luts", name] = some lut then (w, true)
   else match resolve w c ["speedy", "luts"] with
@@ -145,7 +152,8 @@ theorem rust_checked_lut_is_swapped_before_ffmpeg_reads (lut evil : Bytes) :
 /-! ## Target for v2: a private directory or file per run
 
 Every step below allows any number of steps of other users before and after it. Nothing is assumed
-about them beyond `Foreign`. -/
+about them beyond `Foreign`, and that the path to the temp directory `t` is out of their reach (see
+the top of this file). -/
 
 def privateDir (me : Nat) : Node := ⟨me, false, false, .dir fun _ => none⟩
 
@@ -197,14 +205,20 @@ theorem v2_private_dir_lut_is_ours {tr : Nat → Prop} {me t n m : Nat} {s name 
     simp [readFile, resolve_cons h5.entry h5.node (by simp [full]), resolve_cons l hf (by simp),
       resolve_nil, bytesAt, hf]
 
-/-- **#16, target (`tempfile::NamedTempFile`, mode 0600).** The file is created under an unused name
-and filled through its handle, which is the inode itself. FFmpeg, opening the name later, gets
-exactly the built-in LUT, and no other node was written. -/
+/-- **#16, target (`tempfile::NamedTempFile`, mode 0600).** `O_EXCL` creates the file under an
+unused name (`hs`), and it is filled through its handle, which is the inode itself. Creating it
+changes no existing node but the temp directory, and there every existing name still leads where it
+did; filling it writes no other node. FFmpeg, opening the name later, gets exactly the built-in LUT.
+-/
 theorem v2_named_temp_file_lut_is_ours {tr : Nat → Prop} {me t n : Nat} {s : String} {lut : Bytes}
-    {w1 w3 w5 : Fs} (hme : tr me) (ht : Guarded tr w1 t) (hn : w1 n = none)
+    {w1 w3 w5 : Fs} (hme : tr me) (ht : Guarded tr w1 t) (hs : lookup w1 t s = none)
+    (hn : w1 n = none)
     (f : Foreigns tr (mkNode w1 t s n ⟨me, false, false, .file []⟩) w3)
     (f5 : Foreigns tr (set w3 n (some ⟨me, false, false, .file lut⟩)) w5) :
-    (∀ i, i ≠ n → set w3 n (some ⟨me, false, false, .file lut⟩) i = w3 i) ∧
+    (∀ i, i ≠ t → w1 i ≠ none → mkNode w1 t s n ⟨me, false, false, .file []⟩ i = w1 i) ∧
+      (∀ x i, lookup w1 t x = some i →
+        lookup (mkNode w1 t s n ⟨me, false, false, .file []⟩) t x = some i) ∧
+      (∀ i, i ≠ n → set w3 n (some ⟨me, false, false, .file lut⟩) i = w3 i) ∧
       readFile w5 t [s] = some lut := by
   obtain ⟨u, sh, st, e, hd, hu, hst⟩ := ht
   have htn : t ≠ n := by rintro rfl; rw [hd] at hn; cases hn
@@ -220,7 +234,9 @@ theorem v2_named_temp_file_lut_is_ours {tr : Nat → Prop} {me t n : Nat} {s : S
     obtain ⟨u, sh, st, e, h, r⟩ := h3.parent
     exact ⟨u, sh, st, e, by rw [wt]; exact h, r⟩
   have h5 := h4.foreigns f5
-  exact ⟨fun i hi => set_other w3 _ hi, read_name h5.entry h5.node⟩
+  refine ⟨fun i hi hx => mkNode_other w1 s _ (fun e => hx (e ▸ hn)) hi, fun x i hx => ?_,
+    fun i hi => set_other w3 _ hi, read_name h5.entry h5.node⟩
+  rw [lookup_mkNode hd hn, ite_eq_right fun e => by rw [e, hs] at hx; cases hx]; exact hx
 
 /-- Whatever was planted under a name, `mkdir` and `O_EXCL` never use that name: they need it free.
 -/

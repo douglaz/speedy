@@ -19,9 +19,10 @@ import SpeedyFormal.AtomicOutput
 `#audit_package` walks every declaration of every `SpeedyFormal.*` module and fails the build if
 one depends on an axiom other than `propext`, `Classical.choice` and `Quot.sound`. `sorry`,
 `admit`, `native_decide` and hand-written axioms all show up as a forbidden axiom. It also rejects
-`unsafe` and `partial` declarations, a walk that is not exactly the modules in `expected`, and a
-missing headline theorem: `#require_theorems` checks that each name in `openDefects` and
-`v2Targets` is a theorem of this package with no other axiom.
+`unsafe` and `partial` declarations, a walk that is not exactly the modules in `expected` (the walk
+is over the modules imported here, directly or not; this file itself is not in it), and a missing
+headline theorem: `#require_theorems` checks that each name in `openDefects` and `v2Targets` is a
+theorem of this package with no other axiom.
 
 The compiler emits an `unsafe` twin `f._unsafe_rec` for each recursive `f`. The kernel does not let
 a theorem mention an unsafe constant, so only the `unsafe` test skips these names; their axioms are
@@ -34,7 +35,8 @@ namespace Speedy.Audit
 
 def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
-/-- Every module with content. A new module must be added here and imported above. -/
+/-- Every module with content. A new module must be added here and imported above: this file sees
+only what it imports, so a module in neither place goes unnoticed. -/
 def expected : List Name :=
   [`SpeedyFormal.Atempo, `SpeedyFormal.Timeline, `SpeedyFormal.FilterSafety,
     `SpeedyFormal.ColorPipeline, `SpeedyFormal.FixedPaths, `SpeedyFormal.FixedFilters,
@@ -141,6 +143,7 @@ def openDefects : List Name :=
     `Speedy.Rate.rust_bitrate_is_ignored,
     `Speedy.Rate.rust_never_average_bitrate,
     `Speedy.Rate.rust_bitrate_40_gives_crf_23,
+    `Speedy.Rate.hardware_encoders_are_unmeasured,
     `Speedy.LutCache.rust_cache_is_shared_tmp_iff,
     `Speedy.LutCache.rust_planted_link_clobbers_user_file,
     `Speedy.LutCache.rust_checked_lut_is_swapped_before_ffmpeg_reads,
@@ -168,10 +171,13 @@ def v2Targets : List Name :=
     `Speedy.LutCache.v2_handle_must_outlive_ffmpeg,
     `Speedy.AtomicOutput.v2_temp_is_neither_input_nor_output,
     `Speedy.AtomicOutput.v2_failed_run_changes_nothing,
+    `Speedy.AtomicOutput.v2_failed_rename_changes_nothing,
+    `Speedy.AtomicOutput.dir_output_exists,
     `Speedy.AtomicOutput.v2_success_only_adds_output,
     `Speedy.AtomicOutput.v2_interrupted_output_is_old_or_complete,
     `Speedy.AtomicOutput.v2_input_is_never_overwritten,
     `Speedy.AtomicOutput.v2_output_swap_cannot_hit_input,
+    `Speedy.AtomicOutput.v2_renamed_input_loses_its_last_name,
     `Speedy.AtomicOutput.v2_still_needs_the_input_check,
     `Speedy.AtomicOutput.v2_killed_run_leaves_temp,
     `Speedy.AtomicOutput.v2_leftover_temp_is_taken_for_a_clip,

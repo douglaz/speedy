@@ -92,7 +92,14 @@ def write (me : Nat) (w : Fs) (n d : Nat) (s : String) (b : Bytes) : Option Fs :
       | some ⟨u, sh, st, .file _⟩ => some (set w i (some ⟨u, sh, st, .file b⟩))
       | _ => none
 
-/-- `rename(a, b)` inside directory `d`: `b` is replaced, not followed. -/
+/-- The name `s` is a directory itself, not a symlink to one. -/
+def isDir (w : Fs) (d : Nat) (s : String) : Bool :=
+  match (lookup w d s).bind w with
+  | some ⟨_, _, _, .dir _⟩ => true
+  | _ => false
+
+/-- `rename(a, b)` of a file inside directory `d`: `b` is replaced, not followed. The real call
+fails when `b` is a directory; a caller for which that can happen has to test `isDir` first. -/
 def rename (w : Fs) (d : Nat) (a b : String) : Fs :=
   match lookup w d a with
   | none => w

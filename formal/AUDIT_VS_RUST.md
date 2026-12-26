@@ -42,7 +42,7 @@ mechanically. The Rust tests of the fixed commit were read, not run, for this au
 | 16 | P1 | New, by reading: the built-in LUT cache falls back to a shared, predictable directory | Open | `rust_planted_link_clobbers_user_file`, `rust_checked_lut_is_swapped_before_ffmpeg_reads` |
 | 17 | P1* | FFmpeg reads speedy's standard input; a `q` there truncates the output, with exit status 0 | Open | `rust_stdin_q_truncates_silently` |
 | 18 | P1* | `--bitrate` also sends `-crf`; with H.264 and H.265 it has no effect | Open | `rust_bitrate_always_emits_both`, `rust_bitrate_is_ignored` |
-| 19 | P1* | A failed or interrupted run leaves a partial output, or destroys the previous one | Open | `rust_failed_encode_destroys_previous_output` |
+| 19 | P1* | A run that fails or is interrupted after FFmpeg has opened the output leaves a partial output, or destroys the previous one | Open | `rust_failed_encode_destroys_previous_output` |
 
 \* Severity proposed by this audit, not yet confirmed. All three were already on the base commit
 and were found later.
@@ -75,8 +75,9 @@ no other process may
 
 Everything else other processes do is allowed. The first condition cannot be dropped:
 `toctou_swap_hits_input` builds the overwrite from a single such swap, and `hit_iff_target_resolves`
-shows that what the path leads to at the open is all that matters. Closing the race needs a write to
-a new temporary name followed by a rename.
+shows that what the path leads to at the open is all that matters. A write to a new temporary name
+followed by a rename closes the race for a symlink or hard link put under the output name, but not
+for an input renamed over it (see 19 under "Requirements for v2").
 
 Also assumed: the file system reports the same device and inode for the same file. Some network,
 FUSE and overlay file systems do not.
@@ -177,15 +178,21 @@ sound and the route drops it.
 - **18 (P1\*).** `plan` and `transform` always call `quality(effective_quality())` and add the
   bitrate, and the builder writes both (`vp.rs:661`, `:673`; `stabilize.rs:181`, `:188`;
   `fw.rs:602-608`). libx264 and libx265 let `-crf` win: `--bitrate 40` gives the same encode as no
-  flag. VP9 and AV1 treat the bitrate as a cap. ProRes uses neither. No encoder ever gets a plain
-  average bitrate (`rust_never_average_bitrate`). The `instagram`, `youtube` and `tiktok` presets set
-  both, so their bitrates have never applied. Existing tests pin the double flags
+  flag. VP9 and AV1 treat the bitrate as a cap. ProRes uses neither. No encoder in the modelled
+  table (those five) ever gets a plain average bitrate (`rust_never_average_bitrate`). `codec()`
+  passes any other name straight through (`vp.rs:167-180`), such as `h264_nvenc` or `hevc_vaapi`.
+  Those get both flags too, but what they do with them was not measured
+  (`hardware_encoders_are_unmeasured`). The `instagram`, `youtube` and `tiktok` presets set both, so
+  their bitrates have never applied. Existing tests pin the double flags
   (`sdr_preset_argv_unchanged`, `sdr_x265_argv_unchanged`,
   `hdr_accepts_explicit_software_hevc_and_non_colour_flags` in `speedy-cli/src/main.rs`).
 - **19 (P1\*).** Every route ends with `ffmpeg -y` on the output path (`vp.rs:573`,
-  `stabilize.rs:193`, `:255`). After any failure the path holds what the last attempt left
-  (`rust_output_is_last_attempt`): an unfinished MP4 has no index and does not open. There is no
-  `--force`; an existing output is always replaced, so a failed re-run loses the good file.
+  `stabilize.rs:193`, `:255`). Once that FFmpeg has opened the output, a failure leaves what the
+  last attempt wrote (`rust_output_is_last_attempt`): an unfinished MP4 has no index and does not
+  open. There is no `--force`; an existing output is always replaced, so such a failure loses the
+  good file. Earlier failures leave the old file intact: refused options, probing, and on the
+  stabilised route the grade and detection passes, which write to the temp directory
+  (`vp.rs:972-987`). When stitching, only the final `concat` opens the output.
 
 ## Requirements for v2
 
@@ -196,19 +203,23 @@ it.
 
 - `v2_exit_zero_means_complete`: exit status 0 means every frame is in the output, whatever is on
   speedy's standard input, and the caller's input is left alone.
-- `v2_stabilised_success_is_complete`: the same for the stabilised route, detection included.
+- `v2_stabilised_success_is_complete`: the same for the stabilised route with one clip, detection
+  included. Stitching is not composed: that each clip is complete follows, but no theorem joins the
+  clips through the final `concat`.
 - `v2_child_cannot_see_stdin`: also covers FFmpeg's `c` and `C` commands, which change filters.
 
 ### 18. One rate mode per run
 
 - `v2_at_most_one_rate_mode`: an accepted command has `-crf`, or `-b:v`, or neither.
-- `v2_rate_matches_request`, `v2_encoder_obeys_request`: it is the one the user asked for, over any
-  preset, and the encoder acts on it.
-- `v2_refusal_iff`: a run is refused only for both flags at once, or a flag the encoder cannot act on
-  (`--quality` or `--bitrate` with ProRes, `--quality` with an encoder not in the table, `--bitrate 0`,
-  which FFmpeg reads as unset). Refusing rather than warning is a choice, not a consequence.
-  The table (`takes`) lists only encoders that were measured. Others that accept `-crf`, such as
-  libsvtav1, have to be added to it, or `--quality` would be refused for them.
+- `v2_rate_matches_request`: it is the one the user asked for, over any preset, for every encoder.
+- `v2_encoder_obeys_request`: an encoder in the modelled table acts on it. Any other name that
+  `codec()` passes through, NVENC and other hardware encoders included, gets `-b:v` for `--bitrate`
+  with an unmeasured effect.
+- `v2_refusal_iff`: a run is refused only for both flags at once, or a flag ruled out for the
+  encoder (`--quality` or `--bitrate` with ProRes, `--quality` with an encoder not in the table,
+  `--bitrate 0`, which FFmpeg reads as unset). Refusing rather than warning is a choice, not a
+  consequence. The table (`takes`) lists only encoders that were measured. Others that accept
+  `-crf`, such as libsvtav1, have to be added to it, or `--quality` would be refused for them.
 - `v2_every_stabilised_pass_has_one_mode`: the graded intermediate stays a CRF encode.
 
 The choice has to be made where the flags are still known to be explicit. "Leave out `-crf` when a
@@ -220,40 +231,62 @@ decision, because either choice changes what the three presets above are said to
 
 - `v2_private_dir_lut_is_ours` (`TempDir`, 0700) and `v2_named_temp_file_lut_is_ours`
   (`NamedTempFile`, 0600): no existing file or name is changed, and FFmpeg reads exactly the built-in
-  LUT, with other users acting at every point. Unlike finding 5, this is derived from ownership and
-  the sticky bit, not assumed.
+  LUT, with other users acting at every point. Both take the new name to be free, which the
+  exclusive create ensures. Unlike finding 5, this is derived from ownership and the sticky bit, not
+  assumed.
 
 It holds only if:
 
+- the path to the temp directory can be trusted. The theorems start at the directory `TMPDIR` led
+  to. Every directory above it has to belong to root or to this user, and be sticky or not writable
+  by others, or they can move the whole temp directory aside. This is assumed, not proved or
+  checked;
 - the temp directory is sticky or private (`v2_needs_sticky_or_private_parent`);
 - the temp handle lives until FFmpeg has exited (`v2_handle_must_outlive_ffmpeg`). `get_profile_lut`
   returns a bare `PathBuf`, so a `TempDir` made there would be gone before FFmpeg starts.
 
 ### 19. Temporary sibling, then rename
 
+The theorems marked † assume that the output is a regular file or absent (`RegularOrAbsent`). The
+others hold for any output the model has, a directory or symlink included.
+
 - `v2_failed_run_changes_nothing`: after a handled failure the file system is exactly what it was.
-- `v2_interrupted_output_is_old_or_complete`: killed at any step, the output is as before, or complete.
-- `v2_success_only_adds_output`: on success the only change is the new output; no temporary is left.
+- `v2_failed_rename_changes_nothing`: the same when the rename fails because the output is a
+  directory.
+- `v2_interrupted_output_is_old_or_complete` †: killed at any step, the output is as before, or
+  complete.
+- `v2_success_only_adds_output` †: on success the only change is the new output; no temporary is
+  left.
 - `v2_input_is_never_overwritten`: no existing file changes contents and no name but the output's
   changes, with the temporary file next to the input.
-- `v2_output_swap_cannot_hit_input`: closes the race that `toctou_swap_hits_input` shows for
-  `5630049`. Others may retarget the output name mid-run.
-- `v2_run_is_all_or_nothing`: with 17, a run publishes the whole encode or changes nothing.
+- `v2_output_swap_cannot_hit_input`: others may make the output name a symlink or a hard link to an
+  input mid-run, and the run still never changes the bytes of the input's inode. That closes the
+  symlink and hard-link overwrites that `toctou_swap_hits_input` shows for `5630049`.
+- `v2_run_is_all_or_nothing` †: with 17, a run publishes the whole encode or changes nothing.
 
 What the design needs, or does not give:
 
+- **Still assumed: no other process renames an input over the output path after the check.** The
+  output name is then the input's only name, and the run's rename takes it away
+  (`v2_renamed_input_loses_its_last_name` †). `InodeFs` has no link counts, so in the model the
+  bytes stay behind without a name; a real file system frees them.
 - **17 has to land first or together.** On its own, the rename publishes a truncated clip over a good
-  one (`atomic_rename_alone_publishes_truncated_clip`).
+  one (`atomic_rename_alone_publishes_truncated_clip` †).
 - The same-file check stays: a rename over an input still replaces it
-  (`v2_still_needs_the_input_check`).
+  (`v2_still_needs_the_input_check` †).
 - Clean-up needs a live process (`v2_killed_run_leaves_temp`). Rust runs no destructors on Ctrl-C.
 - The temporary name must keep the output's extension, from which FFmpeg picks the container. A
   leftover is then taken for a clip by the next directory input, so `resolve_inputs` has to skip the
   prefix (`v2_leftover_temp_is_taken_for_a_clip`).
 - A rename replaces an output symlink; today the link is written through. Resolve the output first
   (`v2_rename_replaces_an_output_symlink`).
-- The theorems about the output path assume a regular file or nothing there. Devices and FIFOs, which
-  the guard lets through, must be refused or written directly, never renamed over.
+- Devices and FIFOs are not in the model. The guard lets them through; v2 must refuse them or write
+  to them directly, never rename over them.
+- The output's directory must be writable. Today, replacing an existing output needs write
+  permission on the file only. In a sticky directory the rename also needs the user to own the old
+  output or the directory. Not modelled.
+- A rename breaks hard links. Today a second name of the output shows the new encode; after v2 it
+  keeps the old one.
 - The random name must differ from the output's (`Start.ne`), and all retries share one temporary.
 - The published file is the temporary's inode, so it keeps that file's mode. `NamedTempFile` makes it
   0600; an ordinary output is 0644 under the usual umask. Not modelled.
@@ -306,5 +339,12 @@ What the design needs, or does not give:
 ## Build
 
 Lean 4.35.0, no dependencies. From `formal/`: `lake build`. `SpeedyFormal/AxiomAudit.lean` fails the
-build if any declaration uses an axiom other than `propext`, `Classical.choice` and `Quot.sound`, or
-if a module is missing from the audit.
+build if
+
+- a declaration in a `SpeedyFormal.*` module it imports, directly or not, uses an axiom other than
+  `propext`, `Classical.choice` and `Quot.sound`, or is `unsafe` or `partial`;
+- those modules are not exactly the ones in its list `expected`;
+- a theorem named in its lists `openDefects` and `v2Targets` is missing.
+
+It compares its imports with `expected`, not with the files on disk: a new module that is added to
+neither is not audited, and nothing reports it. The audit module does not check itself.
