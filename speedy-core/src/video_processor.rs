@@ -1235,9 +1235,15 @@ impl VideoProcessor {
         segments: &[PathBuf],
         picture: &Path,
     ) -> Result<()> {
+        for (path, info) in self.inputs.iter().zip(&mut infos) {
+            check_sound(path, info)?;
+        }
+        if !infos.iter().any(|clip| clip.has_audio) {
+            return Ok(());
+        }
+        log::info!("Adding the sound");
         let mut clips = Vec::with_capacity(infos.len());
         for ((path, info), segment) in self.inputs.iter().zip(&mut infos).zip(segments) {
-            check_sound(path, info)?;
             if info.has_audio {
                 info.video_start = Some(start_of_picture(path)?);
             }
@@ -1253,10 +1259,6 @@ impl VideoProcessor {
             };
             clips.push((path.as_path(), sound));
         }
-        if clips.iter().all(|(_, sound)| sound.offset.is_none()) {
-            return Ok(());
-        }
-        log::info!("Adding the sound");
         let mut with_sound = picture.with_file_name("sound");
         if let Some(extension) = picture.extension() {
             with_sound.set_extension(extension);

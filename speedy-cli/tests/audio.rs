@@ -377,7 +377,7 @@ fn stabilized_stitch_of_many_uneven_clips_does_not_drift() -> Result<()> {
     Ok(())
 }
 
-/// Not even its time stamps change.
+/// The packets and their time stamps are the same, so the frames are too.
 #[test]
 fn sound_leaves_the_stabilized_picture_as_it_is() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -387,20 +387,18 @@ fn sound_leaves_the_stabilized_picture_as_it_is() -> Result<()> {
     ffmpeg(dir, "-v error -i sound.mov -an -c copy silent.mov")?;
     // MXF ends the picture with the sound.
     for (extension, codec) in [("mp4", "h264"), ("mkv", "h264"), ("mxf", "prores")] {
-        let mut frames = Vec::new();
+        let mut packets = Vec::new();
         for (input, tracks) in [("sound.mov", "48000,1"), ("silent.mov", "")] {
             let out = format!("{input}.{extension}");
             let args = format!("-i {input} -o {out} --stabilize --threads 1 --codec {codec}");
             output(dir, env!("CARGO_BIN_EXE_speedy"), &words(&args))?;
             assert_eq!(audio_tracks(dir, &out)?, tracks, "{out}");
-            let list = format!(
-                "-v error -copyts -i {out} -an -c:v rawvideo -fps_mode passthrough -f framemd5 -"
-            );
-            frames.push(String::from_utf8(ffmpeg(dir, &list)?)?);
+            let list = format!("-v error -copyts -i {out} -an -c copy -f framemd5 -");
+            packets.push(String::from_utf8(ffmpeg(dir, &list)?)?);
         }
-        assert_eq!(frames[0], frames[1], "{extension}");
+        assert_eq!(packets[0], packets[1], "{extension}");
         assert_eq!(
-            frames[0].lines().filter(|l| !l.starts_with('#')).count(),
+            packets[0].lines().filter(|l| !l.starts_with('#')).count(),
             2 * FPS
         );
     }
