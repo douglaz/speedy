@@ -137,7 +137,7 @@ jobs:
       contents: read
     outputs:
       is_master: ${{ steps.ref.outputs.is_master }}
-    
+
     steps:
       # `==` in a workflow expression ignores case, so it would also accept a
       # branch named `Master`. The shell comparison is exact.
