@@ -48,6 +48,9 @@ fn clip(dir: &Path, name: &str, flash: f64, audio: &[&str]) -> Result<()> {
         args.extend_from_slice(&["-map", "1:a", "-map", "0:v"]);
     }
     args.extend_from_slice(&[
+        // Before 7.0 FFmpeg would fill the time before the first picture.
+        "-fps_mode",
+        "passthrough",
         "-c:v",
         "libx264",
         "-threads:v",
@@ -184,11 +187,14 @@ fn single_clip_retimes_sound_that_leads_the_picture() -> Result<()> {
         &["-f", "lavfi", "-i", "sine=f=600:d=0.5"],
     )?;
     encode(dir, &["early.mov"], &["--speed", "2"])?;
-    let info = speedy_core::get_video_info(dir.join("out.mp4"))?;
-    let lead = info.video_start.unwrap_or_default() - info.audio_start.unwrap_or_default();
+    // The tone starts 0.25 s before the picture, whose flash comes after 0.8 s.
+    let picture = flashes(dir, "out.mp4")?;
+    let sound = samples(dir, "out.mp4")?;
+    let tone = sound.iter().position(|s| s.unsigned_abs() > 1000);
+    let tone = tone.context("no tone")? as f64 / RATE as f64;
     assert!(
-        (lead - 0.125).abs() < 0.025,
-        "sound leads picture by {lead}s"
+        picture.len() == 1 && (picture[0] - tone - 0.525).abs() < 0.03,
+        "flashes: {picture:?}; tone at {tone}s"
     );
     Ok(())
 }
@@ -409,13 +415,16 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
         "-c copy -bsf:a noise=drop=1 empty.mkv",
         "-c:v copy -c:a flac unknown.mkv",
         "-c:v copy -an raw.h264",
-        // Broken from the third second on, which only the encode finds out.
+        // Broken from the third second on, which only the encode can find out.
         "-vf tpad=stop_duration=10 -af apad=whole_dur=12 -c:a aac -bsf:a noise=amount='if(lt(n,110),1e9,1)' broken.mkv",
         "-itsoffset 2 -i good.mov -map 1:v -map 0:a -c copy over.mkv",
     ] {
         ffmpeg(dir, &format!("-v error -i good.mov {args}"))?;
     }
     patch(dir, "unknown.mkv", b"A_FLAC", b"A_NONE")?;
+    // Since 8.1 FFmpeg fails if most of a track is broken. Older versions go on.
+    let fails = ffmpeg(dir, "-v quiet -i broken.mkv -map 0:a -f null -").is_err();
+    let broken_tracks = if fails { "" } else { "48000,2" };
 
     for (first, out, tracks) in [
         ("empty.mkv", "out.mp4", "48000,2"),
@@ -423,24 +432,24 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
         // Its sound is over before the picture starts.
         ("over.mkv", "out.mp4", "48000,2"),
         ("raw.h264", "out.mp4", ""),
-        ("broken.mkv", "out.mp4", ""),
+        ("broken.mkv", "out.mp4", broken_tracks),
         // A format without sound.
-        ("good.mov", "out.mjpeg --codec mjpeg", ""),
+        ("good.mov", "out.h264", ""),
     ] {
         let run = Command::new(env!("CARGO_BIN_EXE_speedy"))
             .current_dir(dir)
-            .args(["-i", first, "good.mov", "-o"])
-            .args(out.split(' '))
+            .args(["-i", first, "good.mov", "-o", out])
             .output()?;
-        let out = out.split(' ').next().unwrap_or(out);
         let log = String::from_utf8_lossy(&run.stderr);
         ensure!(run.status.success(), "{first} to {out}: {log}");
-        let warns = first != "over.mkv";
+        // Then the good part of the first clip is heard too.
+        let both = first == "broken.mkv" && !fails;
+        let warns = first != "over.mkv" && !both;
         assert_eq!(log.contains("WARN"), warns, "{first} to {out}: {log}");
         assert_eq!(audio_tracks(dir, out)?, tracks, "{first} to {out}");
         if !tracks.is_empty() {
-            let flash = flashes(dir, out)?.split_off(1);
-            assert_sync(&flash, &samples(dir, out)?, 1);
+            let flash = flashes(dir, out)?.split_off(usize::from(!both));
+            assert_sync(&flash, &samples(dir, out)?, 1 + usize::from(both));
         }
     }
     Ok(())
