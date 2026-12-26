@@ -8,10 +8,11 @@ Two commits are modelled:
   `FixedSpeed`, and for the defects still open there, `FfmpegStdin` (17), `RateControl` (18),
   `LutCache` (16) and `AtomicOutput` (19).
 
-**The last four modules also state requirements for a Rust "v2" pass that has not been written.**
-Theorems named `rust_*` are about models of `5630049`. Theorems named `v2_*` are about a design. They
-say nothing about any existing code, and findings 16 to 19 stay open until the Rust changes and is
-read against them. See "Requirements for v2".
+**The last four modules also state requirements for a Rust "v2" pass.** Theorems named `rust_*` are
+about models of `5630049`. Theorems named `v2_*` are about a design, not about any code. The Rust was
+changed for findings 16 to 19 after `5630049`, and Rust tests cover the changes, but the new code has
+not been modelled or read against the `v2_*` theorems. The table therefore says "Changed, not proved"
+for them. See "Requirements for v2".
 
 `vp.rs` is `speedy-core/src/video_processor.rs`, `fw.rs` is `speedy-core/src/ffmpeg_wrapper.rs`.
 Line numbers are from the fixed commit unless a line says "base".
@@ -39,10 +40,10 @@ mechanically. The Rust tests of the fixed commit were read, not run, for this au
 | 13 | P3 | `--curves` text goes into the filtergraph unquoted | Open | `curves_injects_hflip` |
 | 14 | P3 | `filter_quote` loses spaces at the ends of a file name | Open | `filterQuote_edge_space_lost` |
 | 15 | P3 | Stitch-and-stabilise can be up to one frame per clip longer or shorter | Open | `per_segment_resample_drift` |
-| 16 | P1 | New, by reading: the built-in LUT cache falls back to a shared, predictable directory | Open | `rust_planted_link_clobbers_user_file`, `rust_checked_lut_is_swapped_before_ffmpeg_reads` |
-| 17 | P1* | FFmpeg reads speedy's standard input; a `q` there truncates the output, with exit status 0 | Open | `rust_stdin_q_truncates_silently` |
-| 18 | P1* | `--bitrate` also sends `-crf`; with H.264 and H.265 it has no effect | Open | `rust_bitrate_always_emits_both`, `rust_bitrate_is_ignored` |
-| 19 | P1* | A run that fails or is interrupted after FFmpeg has opened the output leaves a partial output, or destroys the previous one | Open | `rust_failed_encode_destroys_previous_output` |
+| 16 | P1 | New, by reading: the built-in LUT cache falls back to a shared, predictable directory | Changed, not proved | `rust_planted_link_clobbers_user_file`, `rust_checked_lut_is_swapped_before_ffmpeg_reads` |
+| 17 | P1* | FFmpeg reads speedy's standard input; a `q` there truncates the output, with exit status 0 | Changed, not proved | `rust_stdin_q_truncates_silently` |
+| 18 | P1* | `--bitrate` also sends `-crf`; with H.264 and H.265 it has no effect | Changed, not proved | `rust_bitrate_always_emits_both`, `rust_bitrate_is_ignored` |
+| 19 | P1* | A run that fails or is interrupted after FFmpeg has opened the output leaves a partial output, or destroys the previous one | Changed, not proved | `rust_failed_encode_destroys_previous_output` |
 
 \* Severity proposed by this audit, not yet confirmed. All three were already on the base commit
 and were found later.
@@ -137,7 +138,10 @@ exact and shortest chain as before.
 `fixed_dropped_audio_iff_warned`: on both routes the warning is logged exactly when some clip had
 sound and the route drops it.
 
-## Open findings
+## Findings not closed
+
+All of this describes `5630049`. Findings 7 and 12 to 15 are still open. The Rust has changed since
+for 16 to 19.
 
 - **7 (P2).** `setpts=PTS/r` scales the video's start time; `atempo` keeps the audio's (`fw.rs:224`,
   `:237-246`). Audio that starts `o` seconds after video stays off by `o * (1 - 1/r)` for the whole
@@ -196,8 +200,18 @@ sound and the route drops it.
 
 ## Requirements for v2
 
-**Nothing in this section is implemented.** Each theorem says what a design gives, if the Rust follows
-it.
+Each theorem says what a design gives, if the Rust follows it. The Rust now has code for all four
+parts, but **nobody has checked it against these theorems**. "Today" below means `5630049`. Known
+differences from the design:
+
+- The temporary output is a file in a private directory next to the output, not a file of its own.
+- An output that is a link, a device or a playlist is refused, not resolved or written directly.
+- On Unix the new file gets the mode and group of the one it replaces, and on Linux its access list.
+  If that fails, only its owner may open it.
+- If the finished file cannot be moved to the output, it is kept and the error names it, so
+  `v2_failed_run_changes_nothing` does not describe that case.
+- Ctrl-C and SIGTERM stop a running FFmpeg and clean up. A signal after the last look at the flag does
+  not stop the rename. A killed run leaves its temporary directory.
 
 ### 17. `Stdio::null()` on `execute`, `detect` and `concat`
 
@@ -292,7 +306,7 @@ What the design needs, or does not give:
   0600; an ordinary output is 0644 under the usual umask. Not modelled.
 - Interruption means process death. Surviving a power cut also needs an `fsync` before the rename.
 
-## What each invariant says about the fixed code
+## What each invariant says about `5630049`
 
 | Invariant | Status |
 |---|---|
@@ -304,10 +318,10 @@ What the design needs, or does not give:
 | Common canvas never upscales | Holds (`target_never_upscales`) |
 | A value cannot add a filter | Holds for LUT names and `--selective-color`; not for `--curves` (finding 13) |
 | Output never overwrites an input | Holds for regular files, under `Quiet` |
-| Exit status 0 means the whole clip was encoded | Fails (finding 17) |
-| At most one rate-control mode, the one asked for | Fails (finding 18) |
-| No other user can redirect a LUT write or change the LUT used | Fails when the cache is the shared temp directory (finding 16) |
-| A failed run leaves the output path as it was | Fails (finding 19) |
+| Exit status 0 means the whole clip was encoded | Fails (finding 17); changed since, not proved |
+| At most one rate-control mode, the one asked for | Fails (finding 18); changed since, not proved |
+| No other user can redirect a LUT write or change the LUT used | Fails when the cache is the shared temp directory (finding 16); changed since, not proved |
+| A failed run leaves the output path as it was | Fails (finding 19); changed since, not proved |
 | Footage is never left in camera log without a warning | Holds |
 | One well-formed colour chain per accepted configuration, no double LUT | Holds |
 | HDR filter options stay in FFmpeg's ranges | Holds for the whole accepted parameter box |

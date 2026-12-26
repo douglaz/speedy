@@ -129,7 +129,8 @@ elab "#audit_package" : command => do
 #print axioms Speedy.FixedSpeed.fixed_speed_terminates_within_f64
 #print axioms Speedy.FixedSpeed.fixed_speed_sound
 
-/-! Open defects of `5630049`, and requirements for the v2 pass, which is not written yet. -/
+/-! Open defects of `5630049`, and requirements for the v2 pass. The Rust
+has changed since, but was not read against them. -/
 
 /-- Facts about models of the code at `5630049`. -/
 def openDefects : List Name :=
