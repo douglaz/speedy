@@ -266,6 +266,8 @@ fn stitch_keeps_each_offset_and_sizes_sound_to_the_picture() -> Result<()> {
             "-v", "error", "-copyts", "-i", "long.mov", "-c", "copy", "long.mkv",
         ],
     )?;
+    // FFmpeg writes the end of the picture into this tag, MKVToolNix its length.
+    patch(dir, "long.mkv", b"00:00:02.25", b"00:00:02.00")?;
     clip(dir, "silent.mov", 3.0, &[])?;
     clip(
         dir,
@@ -309,6 +311,8 @@ fn stitch_keeps_each_offset_and_sizes_sound_to_the_picture() -> Result<()> {
         assert_quiet(&sound, 2.1 / factor, 3.9 / factor);
         assert_quiet(&sound, 5.65 / factor, 5.85 / factor);
         assert_pitch(&sound, picture[0], 600.0);
+        // Up to the end of the picture.
+        assert_pitch(&sound, 1.62 / factor, 600.0);
         assert_pitch(&sound, picture[1], 900.0);
     }
     Ok(())
@@ -387,6 +391,13 @@ fn ffmpeg(dir: &Path, args: &str) -> Result<Vec<u8>> {
     output(dir, "ffmpeg", &args.split(' ').collect::<Vec<_>>())
 }
 
+fn patch(dir: &Path, name: &str, from: &[u8], to: &[u8]) -> Result<()> {
+    let mut bytes = std::fs::read(dir.join(name))?;
+    let at = bytes.windows(from.len()).position(|part| part == from);
+    bytes[at.context("nothing to patch")?..][..to.len()].copy_from_slice(to);
+    Ok(std::fs::write(dir.join(name), bytes)?)
+}
+
 /// None of these may stop a stitch: it worked while stitches were silent.
 #[test]
 fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
@@ -402,10 +413,7 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
     ] {
         ffmpeg(dir, &format!("-v error -i good.mov {args}"))?;
     }
-    let mut unknown = std::fs::read(dir.join("unknown.mkv"))?;
-    let codec = unknown.windows(6).position(|id| id == b"A_FLAC");
-    unknown[codec.context("no codec ID")?..][..6].copy_from_slice(b"A_NONE");
-    std::fs::write(dir.join("unknown.mkv"), unknown)?;
+    patch(dir, "unknown.mkv", b"A_FLAC", b"A_NONE")?;
 
     for (first, out, tracks) in [
         ("empty.mkv", "out.mp4", "48000,2"),

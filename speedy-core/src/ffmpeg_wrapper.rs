@@ -1081,9 +1081,9 @@ pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
         rotation,
         has_audio: audio.is_some(),
         video_start,
-        video_duration: video.and_then(|s| stream_duration(s, video_start)),
+        video_duration: video.and_then(stream_duration),
         audio_start,
-        audio_duration: audio.and_then(|s| stream_duration(s, audio_start)),
+        audio_duration: audio.and_then(stream_duration),
         color_space,
         color_range,
     })
@@ -1097,18 +1097,10 @@ fn seconds(value: &serde_json::Value) -> Option<f64> {
         .filter(|s| s.is_finite())
 }
 
-fn stream_duration(stream: &serde_json::Value, start: Option<f64>) -> Option<f64> {
-    seconds(&stream["duration"])
-        .filter(|&d| d > 0.0)
-        .or_else(|| {
-            // Matroska and WebM can report a track's end timestamp as a tag.
-            let mut time = stream["tags"]["DURATION"].as_str()?.split(':');
-            let hours: f64 = time.next()?.parse().ok()?;
-            let minutes: f64 = time.next()?.parse().ok()?;
-            let seconds: f64 = time.next()?.parse().ok()?;
-            let duration = hours * 3600.0 + minutes * 60.0 + seconds - start.unwrap_or(0.0);
-            (duration.is_finite() && duration > 0.0).then_some(duration)
-        })
+/// The length the container gives the stream. A Matroska `DURATION` tag does not
+/// count: some programs write the length there, others the time of the end.
+fn stream_duration(stream: &serde_json::Value) -> Option<f64> {
+    seconds(&stream["duration"]).filter(|&d| d > 0.0)
 }
 
 /// The timestamp of the first picture that can be decoded. The start time of the
