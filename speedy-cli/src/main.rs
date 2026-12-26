@@ -1,9 +1,14 @@
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::{flag, low_level};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use speedy_core::{
     InputColor, LutSpace, OutputColor, Preset, VideoProcessor, check_ffmpeg, ensure_ocio_filter,
+    interrupt_flag, is_output_temp,
 };
 
 /// Appended to HDR errors when HDR was only reached through the D-Log default,
@@ -177,6 +182,29 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    let caught = Arc::new(AtomicUsize::new(0));
+    for signal in [SIGINT, SIGTERM] {
+        // The first signal lets the run clean up; another one ends it at once.
+        flag::register_conditional_default(signal, interrupt_flag())?;
+        flag::register(signal, interrupt_flag())?;
+        flag::register_usize(signal, caught.clone(), signal as usize)?;
+    }
+
+    let result = run();
+
+    // End as the signal would have ended us, so that a shell loop around speedy
+    // stops too.
+    let signal = caught.load(Ordering::SeqCst);
+    if signal != 0 {
+        if let Err(e) = &result {
+            eprintln!("Error: {e:?}");
+        }
+        low_level::emulate_default_handler(signal as i32)?;
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches)?;
 
@@ -437,7 +465,8 @@ fn with_rec709_hint(error: anyhow::Error, hdr_defaulted: bool) -> anyhow::Error 
 }
 
 /// Expand the given paths into an ordered list of input files. Directories are
-/// replaced by their video files sorted by name; regular paths are kept as-is.
+/// replaced by their video files sorted by name, without the unfinished outputs
+/// of killed runs; regular paths are kept as-is.
 fn resolve_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in paths {
@@ -445,7 +474,7 @@ fn resolve_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
             let mut dir_files: Vec<PathBuf> = std::fs::read_dir(path)
                 .with_context(|| format!("Failed to read directory: {}", path.display()))?
                 .filter_map(|entry| entry.ok().map(|e| e.path()))
-                .filter(|p| is_video_file(p))
+                .filter(|p| is_video_file(p) && !is_output_temp(p))
                 .collect();
             dir_files.sort();
             if dir_files.is_empty() {

@@ -244,6 +244,129 @@ fn no_pass_gets_both_rate_controls() -> Result<()> {
     Ok(())
 }
 
+/// FFmpeg opens the output, writes a part of it, and then fails, or hangs until
+/// speedy gets a signal.
+#[cfg(unix)]
+fn assert_unfinished_run_changes_nothing(route: &[&str]) -> Result<()> {
+    let clips = clips()?;
+    let dir = clips.path();
+    let out = dir.join("out");
+    std::fs::create_dir(&out)?;
+    for (end, signal) in [
+        ("exit 1", None),
+        ("exec sleep 60", Some("INT")),
+        ("exec sleep 60", Some("TERM")),
+    ] {
+        for old in [None, Some("precious")] {
+            let started = dir.join("started");
+            let _ = std::fs::remove_file(&started);
+            let _ = std::fs::remove_file(out.join("out.mp4"));
+            if let Some(old) = old {
+                std::fs::write(out.join("out.mp4"), old)?;
+            }
+            let hook = format!(
+                "case \"$1 $last\" in -y*'{out}'/*) echo partial >\"$last\"; echo >'{started}'; {end};; esac",
+                out = out.display(),
+                started = started.display()
+            );
+            let mut child = hooked(dir, &hook)?
+                .arg("-i")
+                .args(route)
+                .args(["-o", "out/out.mp4"])
+                .spawn()?;
+            if let Some(signal) = signal {
+                while !started.exists() && child.try_wait()?.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let kill = format!("kill -{signal} {pid}", pid = child.id());
+                Command::new("sh").args(["-c", &kill]).status()?;
+            }
+            let status = child.wait()?;
+            let case = format!("{end}, {signal:?}, {old:?}, {route:?}: {status}");
+            assert!(!status.success(), "{case}");
+            // Dying of the signal is what stops a shell loop around speedy.
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal().is_some(), signal.is_some(), "{case}");
+            let kept = std::fs::read_to_string(out.join("out.mp4")).ok();
+            assert_eq!(kept.as_deref(), old, "{case}");
+            assert_eq!(names(&out)?.len(), old.iter().count(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_or_interrupted_run_leaves_the_output_alone() -> Result<()> {
+    assert_unfinished_run_changes_nothing(&["a.mp4"])
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_or_interrupted_stabilized_run_leaves_the_output_alone() -> Result<()> {
+    assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"])
+}
+
+#[cfg(unix)]
+#[test]
+fn an_output_that_is_not_a_plain_file_is_refused() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = clips()?;
+    let dir = dir.path();
+    std::fs::write(dir.join("target"), "precious")?;
+    symlink("target", dir.join("link.mp4"))?;
+    symlink("nowhere", dir.join("dangling.mp4"))?;
+    std::fs::create_dir(dir.join("dir.mp4"))?;
+    // Opened for reading too, so that a writer does not block.
+    ensure!(
+        Command::new("mkfifo")
+            .arg(dir.join("fifo.mp4"))
+            .status()?
+            .success()
+    );
+    let _reader = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join("fifo.mp4"))?;
+
+    let before = names(dir)?;
+    for output in ["link.mp4", "dangling.mp4", "dir.mp4", "fifo.mp4"] {
+        let run = speedy(dir, &["-i", "a.mp4", "-o", output])?;
+        let log = stderr(&run);
+        assert!(!run.status.success(), "{output} was accepted");
+        assert!(log.contains("not a regular file"), "{output}: {log}");
+    }
+    assert_eq!(names(dir)?, before);
+    assert_eq!(std::fs::read(dir.join("target"))?, b"precious");
+    assert!(dir.join("link.mp4").is_symlink());
+    Ok(())
+}
+
+#[test]
+fn leftovers_of_killed_runs_are_not_inputs() -> Result<()> {
+    let dir = clips()?;
+    let dir = dir.path();
+    std::fs::create_dir(dir.join("out"))?;
+    std::fs::write(dir.join(".speedy-tmp-x7Kq2a.mp4"), "unfinished")?;
+    let run = speedy(dir, &["-i", ".", "-o", "out/out.mp4"])?;
+    assert!(run.status.success(), "{log}", log = stderr(&run));
+    assert_eq!(names(&dir.join("out"))?, ["out.mp4"]);
+
+    // The file keeps the usual mode, or that of the output it replaces.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let out = dir.join("out/out.mp4");
+        let mode = |path: &Path| Ok::<_, anyhow::Error>(path.metadata()?.permissions().mode());
+        assert_eq!(mode(&out)?, mode(&dir.join("a.mp4"))?);
+        std::fs::set_permissions(&out, PermissionsExt::from_mode(0o620))?;
+        let run = speedy(dir, &["-i", "a.mp4", "-o", "out/out.mp4"])?;
+        assert!(run.status.success(), "{log}", log = stderr(&run));
+        assert_eq!(mode(&out)? & 0o777, 0o620);
+    }
+    Ok(())
+}
+
 /// With no home or cache directory. Whoever made `$TMPDIR/speedy/luts` must
 /// neither get us to write through their links nor choose the LUT.
 #[cfg(unix)]

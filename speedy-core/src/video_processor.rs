@@ -1,10 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
+use std::ffi::OsString;
+use std::fs::Permissions;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use tempfile::TempDir;
+use tempfile::{TempDir, TempPath};
 
 use crate::color::{self, HdrGrade, SourceYuv};
-use crate::ffmpeg_wrapper::{absolutize, tool};
+use crate::ffmpeg_wrapper::{absolutize, ensure_not_interrupted, tool};
 use crate::stabilize::{self, VidstabParams};
 use crate::{
     ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, RateControl, VideoInfo,
@@ -19,6 +22,16 @@ type ColorBalanceValues = (f32, f32, f32, f32, f32, f32, f32, f32, f32);
 const HDR_DEFAULT_QUALITY: u8 = 18;
 /// CRF used for Rec.709 output when no quality is set.
 const SDR_DEFAULT_QUALITY: u8 = 23;
+
+/// Start of the name a run encodes under before the finished file is renamed to
+/// the output. A run that is killed leaves such a file behind.
+const OUTPUT_TEMP_PREFIX: &str = ".speedy-tmp-";
+
+/// Whether `path` is named like the unfinished output of a run.
+pub fn is_output_temp(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(OUTPUT_TEMP_PREFIX))
+}
 
 /// DJI's conversion LUTs from `luts/`, compiled in so installed binaries
 /// (release archives, the Nix package) have them without a checkout.
@@ -553,7 +566,7 @@ impl VideoProcessor {
 
         // Refuse an unsupported configuration before any ffmpeg work.
         self.validate()?;
-        self.ensure_output_is_not_an_input()?;
+        self.check_output()?;
 
         // Check FFmpeg availability
         let ffmpeg_version = check_ffmpeg()?;
@@ -587,13 +600,30 @@ impl VideoProcessor {
 
         let profile_lut = self.wanted_profile_lut();
         let profile_lut = profile_lut.as_ref().map(|lut| lut.path.as_path());
+        let temp = self.create_output_temp()?;
 
         // Stabilization needs a different pipeline (per-clip, two-pass vidstab),
         // so route it out before building the single stitch/grade command.
         if self.stabilize {
-            return self.process_stabilized(&infos, profile_lut);
+            self.encode_stabilized(&infos, profile_lut, &temp)?;
+        } else {
+            self.encode(infos, profile_lut, &temp)?;
         }
+        self.publish(temp)?;
 
+        log::info!("Video processing completed successfully!");
+        log::info!("Output saved to: {:?}", self.output_path);
+        Ok(())
+    }
+
+    /// The unstabilized route: one ffmpeg command, written to `output`.
+    fn encode(
+        &self,
+        infos: Vec<VideoInfo>,
+        profile_lut: Option<&Path>,
+        output: &Path,
+    ) -> Result<()> {
+        let info = &infos[0];
         // Probe the first video stream's frame rate specifically, so a file
         // whose first stream is audio/data does not feed a bogus fps into
         // the concat graph.
@@ -603,12 +633,14 @@ impl VideoProcessor {
             String::new()
         };
         let target_fps = self.resolve_target_fps(info)?;
-        let cmd = self.plan(&ProbedInputs {
-            infos,
-            stitch_fps,
-            target_fps,
-            profile_lut: profile_lut.map(Path::to_path_buf),
-        })?;
+        let cmd = self
+            .plan(&ProbedInputs {
+                infos,
+                stitch_fps,
+                target_fps,
+                profile_lut: profile_lut.map(Path::to_path_buf),
+            })?
+            .output(output);
 
         // Set up progress bar
         let pb = ProgressBar::new(100);
@@ -628,38 +660,104 @@ impl VideoProcessor {
             } else {
                 pb_clone.set_message(message);
             }
-        })?;
-
-        log::info!("Video processing completed successfully!");
-        log::info!("Output saved to: {:?}", self.output_path);
-
-        Ok(())
+        })
     }
 
-    /// FFmpeg runs with `-y`, and its own check only compares path strings (on
-    /// the stabilization route, those of our intermediates). Compare the files
-    /// themselves, so `..`, symlinks and hard links are caught too.
-    fn ensure_output_is_not_an_input(&self) -> Result<()> {
-        let output = &self.output_path;
-        if !output.is_file() {
-            return Ok(());
+    /// Check that the output path is free, or a regular file that is safe to
+    /// replace, and return the permissions of that file. Inputs are compared as
+    /// files, not as names, so `..`, symlinks and hard links are caught too.
+    fn check_output(&self) -> Result<Option<Permissions>> {
+        let path = &self.output_path;
+        let output = path.display();
+        ensure!(
+            !is_output_temp(path),
+            "Output {output} is named like speedy's own temporary files ({OUTPUT_TEMP_PREFIX}*); choose another name"
+        );
+        // Their other files would be named after the temporary one.
+        let playlist = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u8") || ext.eq_ignore_ascii_case("mpd"));
+        ensure!(
+            !playlist,
+            "Output {output} would be a playlist with separate segment files, which is not supported; choose a single-file format such as .mp4"
+        );
+        if path.is_file() {
+            for input in &self.inputs {
+                let same = match same_file::is_same_file(input, path) {
+                    // An input that is gone is not the output.
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    same => same.with_context(|| {
+                        format!(
+                            "Could not compare input {input} with output {output}",
+                            input = input.display()
+                        )
+                    })?,
+                };
+                ensure!(
+                    !same,
+                    "Output {output} is also an input ({input}) and would be overwritten; choose another output, or remove it if it is left over from an earlier run",
+                    input = input.display()
+                );
+            }
         }
-        for input in &self.inputs {
-            let same = same_file::is_same_file(input, output).with_context(|| {
+        let existing = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            existing => existing.with_context(|| format!("Could not check output {output}"))?,
+        };
+        ensure!(
+            existing.is_file(),
+            "Output {output} exists and is not a regular file (it is a link, directory or device); choose another output"
+        );
+        let permissions = existing.permissions();
+        ensure!(!permissions.readonly(), "Output {output} is read-only");
+        Ok(Some(permissions))
+    }
+
+    /// Create the file this run encodes into, removed again when dropped. It is
+    /// next to the output, so that it can be renamed over it, and has the same
+    /// extension, from which ffmpeg picks the container.
+    fn create_output_temp(&self) -> Result<TempPath> {
+        let output = absolutize(&self.output_path);
+        let dir = output
+            .parent()
+            .with_context(|| format!("Invalid output path {path}", path = output.display()))?;
+        let mut suffix = OsString::new();
+        if let Some(extension) = output.extension() {
+            suffix.push(".");
+            suffix.push(extension);
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(OUTPUT_TEMP_PREFIX).suffix(&suffix);
+        // Like any new file (the umask applies), not tempfile's private 0600; a
+        // private output that is being replaced stays private.
+        #[cfg(unix)]
+        builder.permissions(
+            self.check_output()?
+                .unwrap_or(std::os::unix::fs::PermissionsExt::from_mode(0o666)),
+        );
+        let temp = builder.tempfile_in(dir).with_context(|| {
+            format!("Failed to create a temp file in {dir}", dir = dir.display())
+        })?;
+        Ok(temp.into_temp_path())
+    }
+
+    /// Move the finished encode to the output path in one step.
+    fn publish(&self, temp: TempPath) -> Result<()> {
+        ensure_not_interrupted()?;
+        // Look again: the encode may have taken hours.
+        if let Some(permissions) = self.check_output()? {
+            std::fs::set_permissions(&temp, permissions)
+                .context("Failed to copy the permissions of the old output")?;
+        }
+        temp.persist(&self.output_path)
+            // The full error would keep the temp file until it is dropped.
+            .map_err(|e| e.error)
+            .with_context(|| {
                 format!(
-                    "Could not compare input {input} with output {output}",
-                    input = input.display(),
-                    output = output.display()
+                    "Failed to move the finished video to {output}",
+                    output = self.output_path.display()
                 )
-            })?;
-            ensure!(
-                !same,
-                "Output {output} is also an input ({input}) and would be overwritten; choose another output, or remove it if it is left over from an earlier run",
-                output = output.display(),
-                input = input.display()
-            );
-        }
-        Ok(())
+            })
     }
 
     /// Build the single ffmpeg command for an unstabilized run from already
@@ -950,8 +1048,13 @@ impl VideoProcessor {
     /// and stabilized independently before concatenation, so smoothing never
     /// crosses a cut (no artificial pan at boundaries). Motion is detected on a
     /// brightness-normalized copy so exposure (EV) changes don't induce shake.
-    /// Stabilized output is video-only.
-    fn process_stabilized(&self, infos: &[VideoInfo], profile_lut: Option<&Path>) -> Result<()> {
+    /// Stabilized output is video-only, and written to `output`.
+    fn encode_stabilized(
+        &self,
+        infos: &[VideoInfo],
+        profile_lut: Option<&Path>,
+        output: &Path,
+    ) -> Result<()> {
         if self.hw_accel {
             log::warn!(
                 "--hw-accel is not applied on the stabilization path; grade/detect/transform use the software codec"
@@ -1020,17 +1123,14 @@ impl VideoProcessor {
             stabilize::detect(&graded, &trf, &params, RETRY_ATTEMPTS)?;
             let stabilized = match stitch {
                 Some(_) => tmp.path().join(format!("stab_{i}.mkv")),
-                None => self.output_path.clone(),
+                None => output.to_path_buf(),
             };
             stabilize::transform(&graded, &stabilized, &trf, &enc, &params, RETRY_ATTEMPTS)?;
             segments.push(stabilized);
         }
         if stitch.is_some() {
-            stabilize::concat(&segments, &self.output_path)?;
+            stabilize::concat(&segments, output)?;
         }
-
-        log::info!("Video processing completed successfully!");
-        log::info!("Output saved to: {:?}", self.output_path);
         Ok(())
     }
 }

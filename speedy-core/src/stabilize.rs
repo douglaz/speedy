@@ -21,7 +21,7 @@
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-use crate::ffmpeg_wrapper::{absolutize, is_mp4_family, tool};
+use crate::ffmpeg_wrapper::{absolutize, ensure_not_interrupted, is_mp4_family, run, tool};
 use crate::{FFmpegCommand, RateControl};
 
 /// Tunables for the two `vidstab` passes.
@@ -123,12 +123,13 @@ pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -
         if let Some(dir) = work_dir(trf) {
             command.current_dir(dir);
         }
-        let status = command
+        command
             .args(["-y", "-hide_banner", "-loglevel", "error"])
             .arg("-i")
             .arg(&input_abs)
-            .args(["-vf", &vf, "-f", "null", "-"])
-            .status();
+            .args(["-vf", &vf, "-f", "null", "-"]);
+        let status = run(&mut command);
+        ensure_not_interrupted()?;
         let wrote = trf.metadata().map(|m| m.len() > 0).unwrap_or(false);
         if matches!(&status, Ok(s) if s.success()) && wrote {
             return Ok(());
@@ -186,6 +187,7 @@ pub fn transform(
             cmd = cmd.threads(threads);
         }
         let ran = cmd.execute(|_, _| {});
+        ensure_not_interrupted()?;
         let got = frame_count(&output_abs);
         if ran.is_ok() && want.is_some() && got == want {
             return Ok(());
@@ -247,7 +249,7 @@ pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
     if is_mp4_family(&output_abs) {
         cmd.args(["-movflags", "+faststart"]);
     }
-    let status = cmd.arg(&output_abs).status();
+    let status = run(cmd.arg(&output_abs));
     if let Err(e) = std::fs::remove_file(&list) {
         log::debug!(
             "could not remove concat list {list}: {e}",

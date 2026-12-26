@@ -21,6 +21,9 @@ env_logger = "0.11"
 tempfile = "3"
 same-file = "1.0"
 
+# Clean-up on Ctrl-C
+signal-hook = { version = "0.4", default-features = false }
+
 # Text processing
 regex = "1.12"
 

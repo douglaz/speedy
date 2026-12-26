@@ -1,12 +1,28 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use crate::color::filter_quote;
+
+static INTERRUPTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
+
+/// Set this flag, for example from a signal handler, to stop the FFmpeg that is
+/// running and make the current and any later run fail after removing its
+/// temporary files.
+pub fn interrupt_flag() -> Arc<AtomicBool> {
+    INTERRUPTED.clone()
+}
+
+pub(crate) fn ensure_not_interrupted() -> Result<()> {
+    ensure!(!INTERRUPTED.load(Ordering::SeqCst), "Interrupted");
+    Ok(())
+}
 
 /// `ffmpeg` or `ffprobe`, cut off from our standard input. While it encodes,
 /// FFmpeg reads one-letter commands from there, terminal or not, and a `q` ends
@@ -15,6 +31,26 @@ pub(crate) fn tool(program: &str) -> Command {
     let mut command = Command::new(program);
     command.stdin(Stdio::null());
     command
+}
+
+/// Run `command` to its end, or until [`interrupt_flag`] is set.
+pub(crate) fn run(command: &mut Command) -> Result<ExitStatus> {
+    ensure_not_interrupted()?;
+    wait(&mut command.spawn()?)
+}
+
+fn wait(child: &mut Child) -> Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            child.kill()?;
+            child.wait()?;
+        }
+        ensure_not_interrupted()?;
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// How the encoder is told to spend bits. One or the other: with both, x264 and
@@ -41,6 +77,7 @@ impl RateControl {
         }
     }
 }
+
 /// FFmpeg command builder with fluent interface
 #[derive(Debug, Clone)]
 pub struct FFmpegCommand {
@@ -190,10 +227,22 @@ impl FFmpegCommand {
         self
     }
 
+    /// Set video bitrate in Mbps. Replaces a quality set earlier.
+    pub fn bitrate(self, mbps: u32) -> Self {
+        self.rate_control(Some(RateControl::Bitrate(mbps)))
+    }
+
     /// Set quality (CRF value, 0-51 for x264/x265). Replaces a bitrate set
     /// earlier.
     pub fn quality(self, crf: u8) -> Self {
         self.rate_control(Some(RateControl::Crf(crf)))
+    }
+
+    /// Write to `path` instead. Its extension must be the original one, which
+    /// [`preserve_metadata`](Self::preserve_metadata) has already looked at.
+    pub(crate) fn output(mut self, path: &Path) -> Self {
+        self.output = path.to_path_buf();
+        self
     }
 
     /// Set encoding preset (ultrafast, fast, medium, slow, veryslow)
@@ -681,6 +730,7 @@ impl FFmpegCommand {
         let cmd_string = format!("{:?}", cmd);
         log::debug!("Raw command: {}", cmd_string);
 
+        ensure_not_interrupted()?;
         let mut child = cmd.spawn().context("Failed to spawn FFmpeg process")?;
 
         // Set up progress monitoring
@@ -750,7 +800,7 @@ impl FFmpegCommand {
         });
 
         // Wait for FFmpeg to complete
-        let status = child.wait().context("Failed to wait for FFmpeg process")?;
+        let status = wait(&mut child).context("Failed to wait for FFmpeg process")?;
 
         // Wait for reader thread to finish and get all output
         let all_output = reader_thread

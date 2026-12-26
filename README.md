@@ -6,7 +6,9 @@ color grading, HDR delivery and stabilization.
 
 - **Your originals are safe.** Speedy refuses an output path that is also an
   input, whether named directly, reached through a link, or picked up from an
-  input directory. Any other existing output file is overwritten.
+  input directory.
+- **No half-written results.** The output appears, or replaces an existing file,
+  only once it is complete. A failed or interrupted run leaves it as it was.
 - **Mistakes surface early.** Unsupported option combinations stop with an error
   before any encoding starts.
 - **Speed-ups stay small.** A 10× speed-up of 30 fps footage stays at 30 fps
@@ -72,7 +74,7 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 | Grading | `--lut`, `--contrast`, `--saturation`, `--dehaze`; HDR only: `--exposure`, `--lut-space` |
 | Rec.709 only | `--vibrance`, `--curves`, `--color-balance`, `--selective-color`, `--hue-shift`, `--denoise`, `--sharpen` |
 | Stabilization | `--stabilize`, `--stabilize-smoothing`, `--no-stabilize` (Rec.709 only) |
-| Encoding | `--codec` (`h264`, `h265`, `vp9`, `av1`, `prores`), `--quality` (CRF), `--bitrate`, `--threads` |
+| Encoding | `--codec` (`h264`, `h265`, `vp9`, `av1`, `prores`), `--quality` (CRF) or `--bitrate`, `--threads` |
 | Picture | `--scale`, `--no-auto-rotate` |
 | Decoding | `--hw-accel` (VAAPI on Linux, VideoToolbox on macOS, DXVA2 on Windows) |
 
@@ -81,6 +83,11 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 ### Good to know
 
 - Stitched and stabilized output has no audio.
+- The output has to be a regular file: links, devices and playlists (`.m3u8`,
+  `.mpd`) are refused. The video is first written to a `.speedy-tmp-*` file next
+  to it, which only a killed run leaves behind; you can delete it.
+- `--bitrate` replaces the constant quality of the preset or the default. ProRes
+  takes neither flag.
 - Clips of different size or orientation are scaled and padded to one frame.
 - When stitching, each clip is stabilized on its own, so the smoothing never
   crosses a cut.
@@ -131,7 +138,8 @@ nix develop -c ./result/bin/speedy -i DJI_0001.MP4 -o hdr.mp4 \
 
 - `--exposure` is in stops and defaults to `0.7`; your value replaces it.
 - A LUT must work in ACEScct and be declared with `--lut-space acescct`.
-- Only H.265 through `libx265` is supported, at CRF 18 unless you set `--quality`.
+- Only H.265 through `libx265` is supported, at CRF 18 unless you set `--quality`
+  or `--bitrate`.
 - D-Log M and the other log profiles, presets, stabilization and the
   Rec.709-only options are refused with an error.
 
