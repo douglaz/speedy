@@ -706,17 +706,25 @@ impl VideoProcessor {
                     Err(e) => obstacle = Some(format!("{e:#}")),
                 }
             }
+            // The picture is shorter by what cannot be decoded, with sound or without.
+            match first_picture(path) {
+                Ok(picture) => {
+                    let lost = picture - info.video_start.unwrap_or(picture);
+                    info.video_duration = info.video_duration.map(|d| (d - lost).min(d));
+                    info.video_start = Some(picture);
+                }
+                Err(e) => {
+                    obstacle = Some(format!(
+                        "the picture of {path}: {e:#}",
+                        path = path.display()
+                    ))
+                }
+            }
             if !info.has_audio {
                 continue;
             }
-            let first = first_picture(path).and_then(|v| Ok((v, first_sound(path)?)));
-            match first {
-                Ok((picture, sound)) => {
-                    // The picture is shorter by what cannot be decoded.
-                    let lost = picture - info.video_start.unwrap_or(picture);
-                    info.video_duration = info.video_duration.map(|d| (d - lost).min(d));
-                    (info.video_start, info.audio_start) = (Some(picture), Some(sound));
-                }
+            match first_sound(path) {
+                Ok(sound) => info.audio_start = Some(sound),
                 Err(e) => {
                     log::warn!(
                         "Cannot use the sound of {path}, which will be silent: {e:#}",

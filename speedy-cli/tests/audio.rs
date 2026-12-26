@@ -455,14 +455,23 @@ fn sound_stays_in_sync_when_the_first_pictures_are_unusable() -> Result<()> {
         ),
     )?;
     // Drop the first keyframe: the next one is a second later.
-    ffmpeg(
-        dir,
-        "-v error -copyts -i all.ts -c copy -bsf:v noise=drop='lt(n,6)' cut.ts",
-    )?;
+    for rest in ["cut.ts", "-an silent.ts", "-bsf:a noise=drop=1 empty.mkv"] {
+        ffmpeg(
+            dir,
+            &format!("-v error -copyts -i all.ts -c copy -bsf:v noise=drop='lt(n,6)' {rest}"),
+        )?;
+    }
     for (inputs, speed) in [(&["cut.ts"][..], "2"), (&["cut.ts", "cut.ts"], "1")] {
         encode(dir, inputs, &["--speed", speed])?;
         let picture = flashes(dir, "out.mp4")?;
         assert_sync(&picture, &samples(dir, "out.mp4")?, inputs.len());
+    }
+    // It lasts one second too if it has no sound, or none that can be used.
+    for first in ["silent.ts", "empty.mkv"] {
+        encode(dir, &[first, "cut.ts"], &[])?;
+        let flash = flashes(dir, "out.mp4")?.split_off(1);
+        assert!((flash[0] - 1.4).abs() < 0.05, "{first}: {flash:?}");
+        assert_sync(&flash, &samples(dir, "out.mp4")?, 1);
     }
     Ok(())
 }
