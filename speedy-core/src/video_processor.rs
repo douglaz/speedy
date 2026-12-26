@@ -3,6 +3,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::path::{Path, PathBuf};
 
 use crate::color::{self, HdrGrade, SourceYuv};
+use crate::ffmpeg_wrapper::absolutize;
 use crate::stabilize::{self, VidstabParams};
 use crate::{
     ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, VideoInfo, WorkingColor,
@@ -278,6 +279,9 @@ impl VideoProcessor {
                 self.lut_space.is_none(),
                 "--lut-space only applies to HDR output (--output-color hlg); Rec.709 output applies the LUT as-is"
             );
+            if let Some(spec) = &self.selective_color {
+                validate_selective_color(spec)?;
+            }
             return Ok(());
         }
 
@@ -480,7 +484,9 @@ impl VideoProcessor {
             InputColor::DjiDLogM => "luts/dji_dlogm_to_rec709.cube",
             InputColor::SLog => "luts/sony_slog_to_rec709.cube",
             InputColor::CLog => "luts/canon_clog_to_rec709.cube",
-            _ => return None,
+            InputColor::VLog => "luts/panasonic_vlog_to_rec709.cube",
+            InputColor::FLog => "luts/fujifilm_flog_to_rec709.cube",
+            InputColor::Standard => return None,
         };
         Some(PathBuf::from(path))
     }
@@ -499,6 +505,7 @@ impl VideoProcessor {
 
         // Refuse an unsupported configuration before any ffmpeg work.
         self.validate()?;
+        self.ensure_output_is_not_an_input()?;
 
         // Check FFmpeg availability
         let ffmpeg_version = check_ffmpeg()?;
@@ -582,6 +589,32 @@ impl VideoProcessor {
         log::info!("Video processing completed successfully!");
         log::info!("Output saved to: {:?}", self.output_path);
 
+        Ok(())
+    }
+
+    /// FFmpeg runs with `-y`, and its own check only compares path strings (on
+    /// the stabilization route, those of our intermediates). Compare the files
+    /// themselves, so `..`, symlinks and hard links are caught too.
+    fn ensure_output_is_not_an_input(&self) -> Result<()> {
+        let output = &self.output_path;
+        if !output.is_file() {
+            return Ok(());
+        }
+        for input in &self.inputs {
+            let same = same_file::is_same_file(input, output).with_context(|| {
+                format!(
+                    "Could not compare input {input} with output {output}",
+                    input = input.display(),
+                    output = output.display()
+                )
+            })?;
+            ensure!(
+                !same,
+                "Output {output} is also an input ({input}) and would be overwritten; choose another output, or remove it if it is left over from an earlier run",
+                output = output.display(),
+                input = input.display()
+            );
+        }
         Ok(())
     }
 
@@ -913,22 +946,14 @@ impl VideoProcessor {
         // warp does not visibly degrade the grade.
         let inter_q = self.effective_quality().min(16);
 
-        // Unique per-call temp dir: the pid alone collides across concurrent
-        // VideoProcessor runs in one process, which would clobber intermediates.
-        let nonce = STAB_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!(
-            "speedy-stab-{pid}-{nonce}",
-            pid = std::process::id()
-        ));
-        std::fs::create_dir_all(&tmp)
-            .with_context(|| format!("Failed to create temp dir {}", tmp.display()))?;
-
-        let result = self.run_stabilize(info, &tmp, &params, target_fps.as_deref(), inter_q);
-
-        if let Err(e) = std::fs::remove_dir_all(&tmp) {
-            log::debug!("could not clean temp dir {tmp}: {e}", tmp = tmp.display());
-        }
-        result?;
+        // Freshly created with a random name, so no other user can plant links
+        // in it, and private, as it holds the footage. Removed on drop.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("speedy-stab-");
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let tmp = builder.tempdir().context("Failed to create temp dir")?;
+        self.run_stabilize(info, tmp.path(), &params, target_fps.as_deref(), inter_q)?;
 
         log::info!("Video processing completed successfully!");
         log::info!("Output saved to: {:?}", self.output_path);
@@ -959,6 +984,11 @@ impl VideoProcessor {
                 "Stabilizing (two-pass vidstab, smoothing={})",
                 params.smoothing
             );
+            if info.has_audio {
+                log::warn!(
+                    "The input has audio, but stabilized output is video-only; audio will be dropped"
+                );
+            }
             let graded = tmp.join("graded_0.mkv");
             let mut clip_info = info.clone();
             clip_info.has_audio = false;
@@ -1046,10 +1076,6 @@ impl VideoProcessor {
 /// retry until the pass validates rather than trusting one exit code.
 const RETRY_ATTEMPTS: u32 = 6;
 
-/// Per-process counter making each stabilization run's temp dir unique, so
-/// concurrent `process()` calls in one process don't clobber each other.
-static STAB_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Probe the first *video* stream's base frame rate (`r_frame_rate`) as an
 /// ffmpeg-ready string (e.g. `"30000/1001"`). Falls back to the formatted
 /// `default` when the value is missing or degenerate (e.g. a non-video first
@@ -1086,7 +1112,7 @@ fn probe_stream_rate(path: &Path, entry: &str) -> Option<String> {
             "-of",
             "default=noprint_wrappers=1:nokey=1",
         ])
-        .arg(path)
+        .arg(absolutize(path))
         .output()
         .ok()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
@@ -1119,13 +1145,6 @@ fn fps_string_value(s: &str) -> Option<f64> {
         let value: f64 = s.trim().parse().ok()?;
         (value > 0.0).then_some(value)
     }
-}
-
-/// Make a path absolute (without requiring it to exist), falling back to the
-/// path as-is. Lets us change ffmpeg's working directory for the LUT/vidstab
-/// path tricks without redirecting relative input/output paths.
-fn absolutize(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Path of the compiled-in LUT `name` under `cache/speedy/luts`, written there
@@ -1177,6 +1196,28 @@ fn validate_speed(multiplier: f64) -> Result<()> {
     if multiplier != 1.0 && (!multiplier.is_finite() || multiplier <= 0.0) {
         anyhow::bail!("Invalid speed {multiplier}; must be a positive, finite number");
     }
+    Ok(())
+}
+
+/// Check a `--selective-color` spec: comma-separated `range=c:m:y:k` entries,
+/// each value from -1 to 1.
+fn validate_selective_color(spec: &str) -> Result<()> {
+    const RANGES: [&str; 9] = [
+        "reds", "yellows", "greens", "cyans", "blues", "magentas", "whites", "neutrals", "blacks",
+    ];
+    let valid = spec.split(',').all(|entry| {
+        entry.split_once('=').is_some_and(|(range, values)| {
+            let in_bounds = |v: &str| v.parse().is_ok_and(|v: f32| (-1.0..=1.0).contains(&v));
+            RANGES.contains(&range)
+                && values.split(':').count() == 4
+                && values.split(':').all(in_bounds)
+        })
+    });
+    ensure!(
+        valid,
+        "Invalid --selective-color {spec:?}; expected e.g. \"reds=0.1:0:-0.1:0,blues=-0.1:0:0.1:0\" (cyan:magenta:yellow:black, -1 to 1) with ranges {ranges}",
+        ranges = RANGES.join(", ")
+    );
     Ok(())
 }
 

@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
+use crate::color::filter_quote;
+
 /// FFmpeg command builder with fluent interface
 #[derive(Debug, Clone)]
 pub struct FFmpegCommand {
@@ -208,8 +210,13 @@ impl FFmpegCommand {
     /// rate: a speed-up then drops frames (a shorter clip at a normal fps) and a
     /// slow-down duplicates them. Pass `None` to keep the raw retimed stream.
     ///
-    /// If `has_audio` is false, only video speed is adjusted.
+    /// If `has_audio` is false, only video speed is adjusted. A multiplier that
+    /// is not positive and finite is ignored with a warning.
     pub fn speed(mut self, multiplier: f64, has_audio: bool, output_fps: Option<&str>) -> Self {
+        if !(multiplier.is_finite() && multiplier > 0.0) {
+            log::warn!("Ignoring invalid speed {multiplier}; expected a positive, finite number");
+            return self;
+        }
         if multiplier != 1.0 {
             // Video speed adjustment. Speed factors are written with `{}`, the
             // shortest exact form, never rounded: 1/6 as 0.1667 stretches the
@@ -274,14 +281,10 @@ impl FFmpegCommand {
         self
     }
 
-    /// Apply a 3D LUT. The path is single-quoted (with embedded `'` escaped as
-    /// `'\''`) so commas/colons/spaces in the filename aren't parsed as
-    /// filtergraph syntax. For an absolute path whose *directory* has special
-    /// characters (e.g. a Windows drive), pair this with `current_dir` and pass
-    /// the basename (see `VideoProcessor::apply_grade`).
+    /// Apply a 3D LUT.
     pub fn lut3d(mut self, lut_file: impl AsRef<Path>) -> Self {
-        let escaped = lut_file.as_ref().to_string_lossy().replace('\'', "'\\''");
-        self.video_filters.push(format!("lut3d=file='{escaped}'"));
+        let file = filter_quote(&lut_file.as_ref().to_string_lossy());
+        self.video_filters.push(format!("lut3d=file={file}"));
         self
     }
 
@@ -418,12 +421,16 @@ impl FFmpegCommand {
         self
     }
 
-    /// Apply selective color adjustments
+    /// Apply CMYK adjustments to color ranges, given as
+    /// `"reds=c:m:y:k,yellows=c:m:y:k,..."`. FFmpeg spells that
+    /// `reds='c m y k':yellows='c m y k'`.
     pub fn selective_color(mut self, config: &str) -> Self {
-        // Selective color allows adjustment of specific color ranges
-        // Format: "reds=r:g:b:n,yellows=r:g:b:n,..."
+        let options = config
+            .replace(':', " ")
+            .replace('=', "='")
+            .replace(',', "':");
         self.video_filters
-            .push(format!("selectivecolor={}", config));
+            .push(format!("selectivecolor={options}'"));
         self
     }
 
@@ -771,6 +778,14 @@ pub fn check_ffmpeg() -> Result<String> {
     }
 }
 
+/// Make a path absolute (without requiring it to exist), falling back to the
+/// path as-is. Lets us change ffmpeg's working directory for the LUT/vidstab
+/// path tricks without redirecting relative input/output paths,
+/// and keeps `12:30.mp4` from being read as a URL with protocol `12`.
+pub(crate) fn absolutize(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Get video metadata using ffprobe
 pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
     let output = Command::new("ffprobe")
@@ -782,7 +797,7 @@ pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
             "-show_format",
             "-show_streams",
         ])
-        .arg(path.as_ref())
+        .arg(absolutize(path.as_ref()))
         .output()
         .context("Failed to run ffprobe")?;
 
@@ -1120,6 +1135,18 @@ mod tests {
         );
         assert!(fc.contains("[0:a]atempo=2.0,atempo=2[a]"), "fc: {fc}");
         Ok(())
+    }
+
+    #[test]
+    fn unusable_speeds_are_ignored_instead_of_looping_forever() {
+        for speed in [0.0, -1.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let args = args_of(
+                &FFmpegCommand::new("in.mp4", "out.mp4")
+                    .speed(speed, true, None)
+                    .build(),
+            );
+            assert_eq!(filter_complex(&args), None, "speed {speed}");
+        }
     }
 
     #[test]

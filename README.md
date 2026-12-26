@@ -84,6 +84,9 @@ This project is a Rust workspace with two crates:
 
 > Note: stitched output is currently video-only — audio tracks from the input
 > clips are not concatenated (a warning is logged when audio is present).
+>
+> An existing output file is overwritten, unless it is also one of the inputs
+> (directly, through a link, or inside an input directory): that is an error.
 
 ## Installation
 
@@ -349,7 +352,7 @@ speedy -i input.mp4 -o output.mp4 --codec h265 --quality 18 --hw-accel
 | `--curves <SPEC>` | Color curves, e.g. `preset=lighter` | — |
 | `--hue-shift <-180..180>` | Hue shift in degrees | — |
 | `--color-balance <SPEC>` | `shadows,midtones,highlights` as `r:g:b` | — |
-| `--selective-color <SPEC>` | Per-color-range adjustments | — |
+| `--selective-color <SPEC>` | Per-color-range adjustments, `range=c:m:y:k,...` (each −1 to 1) | — |
 | `--scale <SPEC>` | Resolution, e.g. `1920x1080` or `1920:-1` | — |
 | `--list-presets` | List available presets and exit | — |
 | `-v, --verbose` | Verbose (debug) logging | off |
@@ -379,8 +382,9 @@ have them too. On first use speedy writes the LUT to
 `<cache>/speedy/luts/` (`$XDG_CACHE_HOME`, `~/.cache` or `%LOCALAPPDATA%`)
 for ffmpeg to read, and rewrites it if it ever differs. A `luts/` folder in
 the working directory takes precedence, which is also where LUTs for the other
-profiles (`luts/sony_slog_to_rec709.cube`, `luts/canon_clog_to_rec709.cube`)
-are looked for.
+profiles are looked for: `luts/sony_slog_to_rec709.cube`,
+`luts/canon_clog_to_rec709.cube`, `luts/panasonic_vlog_to_rec709.cube` and
+`luts/fujifilm_flog_to_rec709.cube`.
 
 ### Available Presets
 

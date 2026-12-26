@@ -156,8 +156,9 @@ struct Args {
     #[arg(long)]
     color_balance: Option<String>,
 
-    /// Selective color adjustment for specific color ranges
-    /// Format: "reds=0.1:0:-0.1:0,blues=-0.1:0:0.1:0"
+    /// Selective color adjustment for specific color ranges, as
+    /// range=cyan:magenta:yellow:black (-1 to 1)
+    /// Example: "reds=0.1:0:-0.1:0,blues=-0.1:0:0.1:0"
     #[arg(long)]
     selective_color: Option<String>,
 
@@ -993,7 +994,7 @@ mod tests {
                     "-i",
                     "/clips/a.mp4",
                     "-filter_complex",
-                    "[0:v]lut3d=file='sony_slog_to_rec709.cube',colorbalance=rs=0.10:gs=-0.10:bs=0.00:rm=0.00:gm=0.00:bm=0.00:rh=-0.10:gh=0.00:bh=0.10,selectivecolor=reds=0.1:0:-0.1:0,format=yuv420p[v]",
+                    "[0:v]lut3d=file='sony_slog_to_rec709.cube',colorbalance=rs=0.10:gs=-0.10:bs=0.00:rm=0.00:gm=0.00:bm=0.00:rh=-0.10:gh=0.00:bh=0.10,selectivecolor=reds='0.1 0 -0.1 0',format=yuv420p[v]",
                     "-map",
                     "[v]",
                     "-map",
@@ -1444,6 +1445,22 @@ mod tests {
                 lut_space.contains("--lut-space only applies to HDR output"),
                 "{lut_space}"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_selective_color_is_rejected() {
+        for spec in [
+            "",
+            "reds",
+            "pinks=0:0:0:0",
+            "reds=0:0:0",
+            "reds=0:0:0:2",
+            "reds=0:0:0:nan",
+            "reds=0:0:0:0,hflip",
+        ] {
+            let error = error_of(&with(&SINGLE, &["--selective-color", spec]));
+            assert!(error.contains("--selective-color"), "{spec:?}: {error}");
         }
     }
 

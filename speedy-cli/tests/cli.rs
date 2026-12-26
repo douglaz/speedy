@@ -1,0 +1,166 @@
+//! Runs the real binary against real FFmpeg on small generated clips: these
+//! cases are about what FFmpeg accepts and which files end up overwritten.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use anyhow::{Result, ensure};
+use tempfile::TempDir;
+
+/// A temp dir with `a.mp4` and `b.mp4` (short clips with sound).
+fn clips() -> Result<TempDir> {
+    let dir = tempfile::tempdir()?;
+    for name in ["a.mp4", "b.mp4"] {
+        let made = Command::new("ffmpeg")
+            .current_dir(&dir)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=d=0.4:s=128x96"])
+            .args(["-f", "lavfi", "-i", "sine=d=0.4", "-pix_fmt", "yuv420p"])
+            .arg(name)
+            .status()?;
+        ensure!(made.success(), "could not generate {name}");
+    }
+    Ok(dir)
+}
+
+fn speedy(dir: &Path, args: &[&str]) -> Result<Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_speedy"))
+        .current_dir(dir)
+        .args(args)
+        .output()?)
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn an_output_that_is_also_an_input_is_refused_and_left_alone() -> Result<()> {
+    let dir = clips()?;
+    let dir = dir.path();
+    std::fs::create_dir(dir.join("sub"))?;
+    std::fs::hard_link(dir.join("a.mp4"), dir.join("sub/hard.mp4"))?;
+    let mut outputs = vec!["a.mp4", "sub/../a.mp4", "sub/hard.mp4"];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../a.mp4", dir.join("sub/soft.mp4"))?;
+        outputs.push("sub/soft.mp4");
+    }
+
+    let before = std::fs::read(dir.join("a.mp4"))?;
+    for output in outputs {
+        for args in [
+            &["-i", "a.mp4", "-o", output, "--stabilize"][..],
+            &["-i", "a.mp4", "-o", output],
+            &["-i", "b.mp4", "a.mp4", "-o", output, "--stabilize"],
+            // A directory that holds the output: either a source clip or the
+            // result of an earlier run, which must not be stitched back in.
+            &["-i", ".", "-o", output],
+        ] {
+            let run = speedy(dir, args)?;
+            let log = stderr(&run);
+            assert!(
+                std::fs::read(dir.join("a.mp4"))? == before,
+                "{args:?} changed the source clip"
+            );
+            assert!(!run.status.success(), "{args:?} was accepted");
+            assert!(log.contains("is also an input"), "{args:?}: {log}");
+        }
+    }
+
+    // An existing output that is not an input is still overwritten.
+    std::fs::write(dir.join("out.mp4"), "old")?;
+    let run = speedy(dir, &["-i", "a.mp4", "-o", "out.mp4"])?;
+    assert!(run.status.success(), "{log}", log = stderr(&run));
+    assert!(std::fs::metadata(dir.join("out.mp4"))?.len() > 3);
+    Ok(())
+}
+
+#[test]
+fn documented_selective_color_and_portrait_preset_run() -> Result<()> {
+    let dir = clips()?;
+    for args in [
+        ["--selective-color", "reds=0.1:0:-0.1:0,blues=-0.1:0:0.1:0"],
+        ["--preset", "portrait"],
+    ] {
+        let run = speedy(
+            dir.path(),
+            &["-i", "a.mp4", "-o", "out.mp4", args[0], args[1]],
+        )?;
+        assert!(run.status.success(), "{args:?}: {log}", log = stderr(&run));
+    }
+    Ok(())
+}
+
+#[test]
+fn log_profile_without_a_lut_warns() -> Result<()> {
+    let dir = clips()?;
+    for profile in ["s-log", "c-log", "v-log", "f-log"] {
+        let run = speedy(
+            dir.path(),
+            &["-i", "a.mp4", "-o", "out.mp4", "--profile", profile],
+        )?;
+        let log = stderr(&run);
+        assert!(run.status.success(), "{profile}: {log}");
+        assert!(
+            log.contains("skipping color conversion"),
+            "{profile}: {log}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn names_with_ffmpeg_syntax_are_taken_literally() -> Result<()> {
+    let dir = clips()?;
+    let dir = dir.path();
+    std::fs::rename(dir.join("a.mp4"), dir.join("12:30.mp4"))?;
+    let cube = format!("LUT_3D_SIZE 2\n{}", "0 0 0\n".repeat(8));
+    for (input, lut) in [
+        ("12:30.mp4", "plain.cube"),
+        ("b.mp4", "x:y.cube"),
+        ("b.mp4", "it's.cube"),
+        ("b.mp4", r"a\b.cube"),
+    ] {
+        std::fs::write(dir.join(lut), &cube)?;
+        // The speed change makes speedy probe the frame rate as well.
+        let args = ["-i", input, "-o", "out.mp4", "--lut", lut, "--speed", "2"];
+        let run = speedy(dir, &args)?;
+        assert!(run.status.success(), "{args:?}: {log}", log = stderr(&run));
+    }
+    Ok(())
+}
+
+#[test]
+fn stabilizing_a_clip_with_sound_warns_that_audio_is_dropped() -> Result<()> {
+    let dir = clips()?;
+    let run = speedy(dir.path(), &["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])?;
+    let log = stderr(&run);
+    assert!(log.contains("audio will be dropped"), "{log}");
+    Ok(())
+}
+
+/// `exec` keeps the shell's pid, so the shell can plant the directory name a
+/// pid-based scheme would use, with a link to someone else's file inside.
+#[cfg(unix)]
+#[test]
+fn stabilization_ignores_a_planted_temp_dir() -> Result<()> {
+    let dir = clips()?;
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir(&tmp)?;
+    std::fs::write(dir.path().join("victim"), "precious")?;
+    Command::new("sh")
+        .current_dir(dir.path())
+        .env("TMPDIR", &tmp)
+        .args([
+            "-c",
+            r#"d="$TMPDIR/speedy-stab-$$-0"; mkdir "$d" && ln -s ../../victim "$d/graded_0.mkv" && exec "$0" "$@""#,
+            env!("CARGO_BIN_EXE_speedy"),
+        ])
+        .args(["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])
+        .output()?;
+    assert_eq!(std::fs::read(dir.path().join("victim"))?, b"precious");
+    // Only the planted directory is left: speedy removed its own.
+    assert_eq!(std::fs::read_dir(&tmp)?.count(), 1);
+    Ok(())
+}
