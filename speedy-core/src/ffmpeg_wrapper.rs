@@ -324,6 +324,14 @@ impl FFmpegCommand {
         self
     }
 
+    /// Put the audio on the picture's clock before applying the tempo change.
+    pub(crate) fn align_audio_start(self, offset: f64) -> Self {
+        self.video_filter("setpts=PTS-STARTPTS")
+            .audio_filter(&format!(
+                "asetpts=PTS-STARTPTS+({offset})/TB,aresample=async=1:first_pts=0"
+            ))
+    }
+
     /// Set video speed (affects both video and audio).
     ///
     /// `setpts` only rescales timestamps, so a speed-up on its own keeps every
@@ -939,17 +947,27 @@ pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
     }
 
     let json = String::from_utf8_lossy(&output.stdout);
+    let probe: serde_json::Value = serde_json::from_str(&json).with_context(|| {
+        format!(
+            "Invalid probe metadata for {path}",
+            path = path.as_ref().display()
+        )
+    })?;
+    let streams = probe["streams"].as_array().context("Missing stream list")?;
+    let first_stream = |kind| {
+        streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some(kind))
+    };
+    let video = first_stream("video");
+    let audio = first_stream("audio");
 
-    // Parse JSON output (simplified for now)
-    // In production, use serde_json to properly parse
-
-    // Extract basic info using regex (simplified)
+    // Keep the legacy extraction for fields unrelated to stream timing.
     let duration_regex = Regex::new(r#""duration":\s*"(\d+\.\d+)""#).unwrap();
     let width_regex = Regex::new(r#""width":\s*(\d+)"#).unwrap();
     let height_regex = Regex::new(r#""height":\s*(\d+)"#).unwrap();
     let fps_regex = Regex::new(r#""r_frame_rate":\s*"(\d+)/(\d+)""#).unwrap();
     let rotation_regex = Regex::new(r#""rotation":\s*(-?\d+)"#).unwrap();
-    let audio_regex = Regex::new(r#""codec_type":\s*"audio""#).unwrap();
     let color_space_regex = Regex::new(r#""color_space":\s*"([^"]+)""#).unwrap();
     let color_range_regex = Regex::new(r#""color_range":\s*"([^"]+)""#).unwrap();
 
@@ -982,8 +1000,6 @@ pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
         .and_then(|c| c[1].parse().ok())
         .unwrap_or(0);
 
-    let has_audio = audio_regex.is_match(&json);
-
     let color_space = color_space_regex.captures(&json).map(|c| c[1].to_string());
     let color_range = color_range_regex.captures(&json).map(|c| c[1].to_string());
 
@@ -993,10 +1009,22 @@ pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
         height,
         fps,
         rotation,
-        has_audio,
+        has_audio: audio.is_some(),
+        video_start: stream_seconds(video, "start_time"),
+        video_duration: stream_seconds(video, "duration"),
+        audio_start: stream_seconds(audio, "start_time"),
+        audio_duration: stream_seconds(audio, "duration"),
         color_space,
         color_range,
     })
+}
+
+fn stream_seconds(stream: Option<&serde_json::Value>, key: &str) -> Option<f64> {
+    stream?[key]
+        .as_str()?
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite())
 }
 
 #[derive(Debug, Clone)]
@@ -1007,11 +1035,23 @@ pub struct VideoInfo {
     pub fps: f64,
     pub rotation: i32,
     pub has_audio: bool,
+    /// First video stream start timestamp and duration, in seconds.
+    pub video_start: Option<f64>,
+    pub video_duration: Option<f64>,
+    /// First audio stream start timestamp and duration, in seconds.
+    pub audio_start: Option<f64>,
+    pub audio_duration: Option<f64>,
     /// YUV matrix tag of the video stream (ffprobe `color_space`, e.g.
     /// `bt709`), if the source carries one.
     pub color_space: Option<String>,
     /// Colour range tag of the video stream (`tv` or `pc`), if present.
     pub color_range: Option<String>,
+}
+
+impl VideoInfo {
+    pub(crate) fn audio_offset(&self) -> f64 {
+        self.audio_start.unwrap_or(0.0) - self.video_start.unwrap_or(0.0)
+    }
 }
 
 #[cfg(test)]

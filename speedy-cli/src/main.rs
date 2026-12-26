@@ -542,6 +542,10 @@ mod tests {
             fps: 30.0,
             rotation: 0,
             has_audio,
+            video_start: None,
+            video_duration: Some(1.0),
+            audio_start: None,
+            audio_duration: has_audio.then_some(1.0),
             color_space: Some("bt709".to_string()),
             color_range: Some("tv".to_string()),
         }

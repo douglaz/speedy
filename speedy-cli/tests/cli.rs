@@ -153,12 +153,12 @@ fn jitter(video: &Path) -> Result<u64> {
         .args(["-vf", "crop=160:120", "-f", "rawvideo", "-pix_fmt", "gray"])
         .arg("-")
         .output()?;
-    let frames: Vec<_> = run.stdout.chunks_exact(FRAME).collect();
+    let (frames, _) = run.stdout.as_chunks::<FRAME>();
     ensure!(frames.len() > 20, "{log}", log = stderr(&run));
     let difference = |(&a, &b): (&u8, &u8)| u64::from(a.abs_diff(b));
     frames
         .windows(2)
-        .map(|pair| pair[0].iter().zip(pair[1]).map(difference).sum())
+        .map(|pair| pair[0].iter().zip(&pair[1]).map(difference).sum())
         .max()
         .context("no frames")
 }

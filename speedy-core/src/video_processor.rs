@@ -830,6 +830,11 @@ impl VideoProcessor {
             cmd = cmd
                 .concat_normalize(width, height, &probed.stitch_fps)
                 .total_duration(total);
+        } else if info.has_audio && self.speed_multiplier != 1.0 {
+            let offset = info.audio_offset();
+            if offset != 0.0 {
+                cmd = cmd.align_audio_start(offset);
+            }
         }
 
         // Set threads if specified
@@ -1504,6 +1509,10 @@ mod tests {
             fps: 30.0,
             rotation,
             has_audio: false,
+            video_start: None,
+            video_duration: None,
+            audio_start: None,
+            audio_duration: None,
             color_space: None,
             color_range: None,
         }
