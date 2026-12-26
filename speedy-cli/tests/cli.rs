@@ -187,6 +187,14 @@ fn hooked(dir: &Path, hook: &str) -> Result<Command> {
     Ok(command)
 }
 
+fn names(dir: &Path) -> Result<Vec<String>> {
+    let mut names = std::fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
 #[cfg(unix)]
 #[test]
 fn ffmpeg_never_reads_our_standard_input() -> Result<()> {
@@ -232,6 +240,59 @@ fn no_pass_gets_both_rate_controls() -> Result<()> {
         for pass in log.lines() {
             assert!(!(pass.contains("-crf") && pass.contains("-b:v")), "{pass}");
         }
+    }
+    Ok(())
+}
+
+/// With no home or cache directory. Whoever made `$TMPDIR/speedy/luts` must
+/// neither get us to write through their links nor choose the LUT.
+#[cfg(unix)]
+#[test]
+fn built_in_lut_ignores_a_planted_shared_cache() -> Result<()> {
+    let dir = clips()?;
+    let dir = dir.path();
+    let tmp = dir.join("tmp");
+    let cache = tmp.join("speedy/luts");
+    std::fs::create_dir_all(&cache)?;
+    std::fs::write(dir.join("victim"), "precious")?;
+    let name = "mavic4_pro_dlog_to_rec709.cube";
+    std::fs::write(cache.join(name), "theirs")?;
+    // `exec` keeps the shell's pid, as in the test above.
+    let planted = format!(
+        "ln -s '{victim}' \"$TMPDIR/speedy/luts/{name}.$$.tmp\" && exec \"$0\" \"$@\"",
+        victim = dir.join("victim").display()
+    );
+    for route in [&["-i", "a.mp4"][..], &["-i", "a.mp4", "--stabilize"]] {
+        let run = Command::new("sh")
+            .current_dir(dir)
+            .env("TMPDIR", &tmp)
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("HOME")
+            .env_remove("LOCALAPPDATA")
+            .args(["-c", &planted, env!("CARGO_BIN_EXE_speedy")])
+            .args(route)
+            .args(["-o", "built-in.mp4", "--profile", "d-log"])
+            .args(["--output-color", "rec709"])
+            .output()?;
+        let log = stderr(&run);
+        assert!(run.status.success(), "{route:?}: {log}");
+        assert_eq!(std::fs::read(dir.join("victim"))?, b"precious", "{route:?}");
+        assert_eq!(std::fs::read(cache.join(name))?, b"theirs", "{route:?}");
+        assert_eq!(names(&tmp)?, ["speedy"], "{route:?} left temp files");
+
+        // FFmpeg did read our LUT: naming the shipped file gives the same video.
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../luts");
+        let run = Command::new(env!("CARGO_BIN_EXE_speedy"))
+            .current_dir(dir)
+            .args(route)
+            .args(["-o", "shipped.mp4", "--lut"])
+            .arg(shipped.join(name))
+            .output()?;
+        assert!(run.status.success(), "{log}", log = stderr(&run));
+        assert!(
+            std::fs::read(dir.join("built-in.mp4"))? == std::fs::read(dir.join("shipped.mp4"))?,
+            "{route:?}: the built-in LUT was not applied"
+        );
     }
     Ok(())
 }

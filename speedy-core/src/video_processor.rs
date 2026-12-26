@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{absolutize, tool};
@@ -44,6 +45,13 @@ pub struct ProbedInputs {
     pub target_fps: Option<String>,
     /// Rec.709 conversion LUT for the input colour, when one is installed.
     pub profile_lut: Option<PathBuf>,
+}
+
+/// The Rec.709 LUT of a log profile. A built-in one is a temp file that goes
+/// away when this is dropped, so it has to outlive the ffmpeg that reads it.
+struct ProfileLut {
+    path: PathBuf,
+    _temp: Option<TempDir>,
 }
 
 pub struct VideoProcessor {
@@ -486,14 +494,17 @@ impl VideoProcessor {
     /// come from the copies compiled into the binary. A missing profile LUT is
     /// not fatal: we log a warning and skip the color conversion rather than
     /// aborting, letting the other preset adjustments still apply.
-    fn get_profile_lut(&self) -> Option<PathBuf> {
+    fn get_profile_lut(&self) -> Option<ProfileLut> {
         let lut_path = self.profile_lut_path()?;
         if lut_path.exists() {
-            return Some(lut_path);
+            return Some(ProfileLut {
+                path: lut_path,
+                _temp: None,
+            });
         }
         let name = lut_path.file_name()?.to_str()?;
-        if let Some(path) = embedded_lut(name, &user_cache_dir()) {
-            return Some(path);
+        if let Some(lut) = embedded_lut(name) {
+            return Some(lut);
         }
         log::warn!(
             "{label} LUT not found at {path}; skipping color conversion",
@@ -506,7 +517,7 @@ impl VideoProcessor {
     /// The profile LUT to apply, looked up only when it would be used: an
     /// explicit `--lut` replaces it, and the HDR route never takes a Rec.709
     /// LUT.
-    fn wanted_profile_lut(&self) -> Option<PathBuf> {
+    fn wanted_profile_lut(&self) -> Option<ProfileLut> {
         if self.lut_file.is_some() || self.color.is_hdr() {
             return None;
         }
@@ -574,10 +585,13 @@ impl VideoProcessor {
             log::warn!("stabilize_smoothing has no effect without stabilization enabled");
         }
 
+        let profile_lut = self.wanted_profile_lut();
+        let profile_lut = profile_lut.as_ref().map(|lut| lut.path.as_path());
+
         // Stabilization needs a different pipeline (per-clip, two-pass vidstab),
         // so route it out before building the single stitch/grade command.
         if self.stabilize {
-            return self.process_stabilized(&infos);
+            return self.process_stabilized(&infos, profile_lut);
         }
 
         // Probe the first video stream's frame rate specifically, so a file
@@ -593,7 +607,7 @@ impl VideoProcessor {
             infos,
             stitch_fps,
             target_fps,
-            profile_lut: self.wanted_profile_lut(),
+            profile_lut: profile_lut.map(Path::to_path_buf),
         })?;
 
         // Set up progress bar
@@ -732,7 +746,7 @@ impl VideoProcessor {
             self.apply_hdr_grade(cmd, &probed.infos, target_fps)
         } else {
             // Apply the grade: speed, LUT, dehaze, colour, rotation, scaling, etc.
-            Ok(self.apply_grade_with_lut(cmd, info, target_fps, probed.profile_lut.clone()))
+            Ok(self.apply_grade(cmd, info, target_fps, probed.profile_lut.as_deref()))
         }
     }
 
@@ -778,7 +792,7 @@ impl VideoProcessor {
         }
 
         // Reference the LUT by basename from its own directory, as on the
-        // Rec.709 route (see apply_grade_with_lut).
+        // Rec.709 route (see apply_grade).
         let lut_name = match &self.lut_file {
             Some(lut) => {
                 if let Some(parent) = lut.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -834,21 +848,10 @@ impl VideoProcessor {
     /// by the single-command path and the per-clip stabilization path.
     fn apply_grade(
         &self,
-        cmd: FFmpegCommand,
-        info: &crate::VideoInfo,
-        target_fps: Option<&str>,
-    ) -> FFmpegCommand {
-        self.apply_grade_with_lut(cmd, info, target_fps, self.wanted_profile_lut())
-    }
-
-    /// [`apply_grade`](Self::apply_grade) with the profile LUT lookup already
-    /// done by the caller.
-    fn apply_grade_with_lut(
-        &self,
         mut cmd: FFmpegCommand,
         info: &crate::VideoInfo,
         target_fps: Option<&str>,
-        profile_lut: Option<PathBuf>,
+        profile_lut: Option<&Path>,
     ) -> FFmpegCommand {
         // Speed (resampled to the target fps so a speed-up drops frames).
         if self.speed_multiplier != 1.0 {
@@ -866,7 +869,7 @@ impl VideoProcessor {
         // colons/backslashes/commas (Windows drives, odd dirs) isn't mis-parsed
         // as filtergraph syntax. Input/output paths are absolute, so changing
         // the working directory is safe.
-        let lut = self.lut_file.clone().or(profile_lut);
+        let lut = self.lut_file.as_deref().or(profile_lut);
         if let Some(lut) = lut {
             if self.lut_file.is_none() {
                 log::info!(
@@ -882,7 +885,7 @@ impl VideoProcessor {
                 (Some(parent), Some(name)) => {
                     cmd = cmd.current_dir(absolutize(parent)).lut3d(name);
                 }
-                _ => cmd = cmd.lut3d(&lut),
+                _ => cmd = cmd.lut3d(lut),
             }
         }
 
@@ -948,7 +951,7 @@ impl VideoProcessor {
     /// crosses a cut (no artificial pan at boundaries). Motion is detected on a
     /// brightness-normalized copy so exposure (EV) changes don't induce shake.
     /// Stabilized output is video-only.
-    fn process_stabilized(&self, infos: &[VideoInfo]) -> Result<()> {
+    fn process_stabilized(&self, infos: &[VideoInfo], profile_lut: Option<&Path>) -> Result<()> {
         if self.hw_accel {
             log::warn!(
                 "--hw-accel is not applied on the stabilization path; grade/detect/transform use the software codec"
@@ -979,13 +982,7 @@ impl VideoProcessor {
         };
         let inter_rate = Some(RateControl::Crf(inter_crf)).filter(|rate| rate.suits(enc.codec));
 
-        // Freshly created with a random name, so no other user can plant links
-        // in it, and private, as it holds the footage. Removed on drop.
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("speedy-stab-");
-        #[cfg(unix)]
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let tmp = builder.tempdir().context("Failed to create temp dir")?;
+        let tmp = private_temp_dir("speedy-stab-")?;
 
         // Stitched segments get a common size and frame rate, so the
         // stream-copy concat sees matching frames and time bases.
@@ -1017,7 +1014,7 @@ impl VideoProcessor {
             if let Some(threads) = self.threads {
                 cmd = cmd.threads(threads);
             }
-            self.apply_grade(cmd, info, target_fps.as_deref())
+            self.apply_grade(cmd, info, target_fps.as_deref(), profile_lut)
                 .execute(|_, _| {})?;
             let trf = tmp.path().join(format!("t_{i}.trf"));
             stabilize::detect(&graded, &trf, &params, RETRY_ATTEMPTS)?;
@@ -1114,46 +1111,32 @@ fn fps_string_value(s: &str) -> Option<f64> {
     }
 }
 
-/// Path of the compiled-in LUT `name` under `cache/speedy/luts`, written there
-/// first when missing or different (ffmpeg's `lut3d` reads a file). `None`
-/// when no LUT of that name is compiled in or the file cannot be written.
-fn embedded_lut(name: &str, cache: &Path) -> Option<PathBuf> {
+/// The compiled-in LUT `name`, written to a private temp dir (ffmpeg's `lut3d`
+/// reads a file). `None` when there is no such LUT or it cannot be written.
+fn embedded_lut(name: &str) -> Option<ProfileLut> {
     let (_, content) = EMBEDDED_LUTS.iter().find(|(n, _)| *n == name)?;
-    let dir = cache.join("speedy").join("luts");
-    let path = dir.join(name);
-    if std::fs::read_to_string(&path).is_ok_and(|on_disk| on_disk == *content) {
-        return Some(path);
-    }
-    // Write to a per-process name and rename, so concurrent runs never read a
-    // half-written LUT.
-    let tmp = dir.join(format!("{name}.{pid}.tmp", pid = std::process::id()));
-    let written = std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(&tmp, content))
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    match written {
-        Ok(()) => Some(path),
-        Err(e) => {
-            log::warn!(
-                "Could not write the built-in {name} to {dir}: {e}",
-                dir = dir.display()
-            );
-            None
-        }
-    }
+    let write = || -> Result<ProfileLut> {
+        let dir = private_temp_dir("speedy-lut-")?;
+        let path = dir.path().join(name);
+        std::fs::write(&path, content)?;
+        Ok(ProfileLut {
+            path,
+            _temp: Some(dir),
+        })
+    };
+    write()
+        .inspect_err(|e| log::warn!("Could not write out the built-in {name}: {e:#}"))
+        .ok()
 }
 
-/// The per-user cache directory: `$XDG_CACHE_HOME`, `~/.cache`, or
-/// `%LOCALAPPDATA%`, else the system temp dir.
-fn user_cache_dir() -> PathBuf {
-    let var = |key| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    var("XDG_CACHE_HOME")
-        .or_else(|| var("HOME").map(|home| home.join(".cache")))
-        .or_else(|| var("LOCALAPPDATA"))
-        .unwrap_or_else(std::env::temp_dir)
+/// Freshly created with a random name, so no other user can plant links in it,
+/// and closed to them. Removed on drop.
+fn private_temp_dir(prefix: &str) -> Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir().context("Failed to create temp dir")
 }
 
 /// Validate a speed multiplier. `1.0` (no-op) is fine; otherwise it must be
@@ -1273,24 +1256,7 @@ mod tests {
         }
         let processor =
             VideoProcessor::new("in.mp4", "out.mp4").input_color(crate::InputColor::SLog);
-        assert_eq!(processor.get_profile_lut(), None);
-    }
-
-    #[test]
-    fn embedded_lut_is_written_once_and_repaired() -> Result<()> {
-        let cache =
-            std::env::temp_dir().join(format!("speedy-lut-test-{pid}", pid = std::process::id()));
-        let (name, content) = EMBEDDED_LUTS[1];
-        let path = embedded_lut(name, &cache).context("embedded LUT not written")?;
-        assert_eq!(path, cache.join("speedy/luts/dji_dlogm_to_rec709.cube"));
-        assert_eq!(std::fs::read_to_string(&path)?, content);
-        // A stale or tampered copy is replaced, not trusted.
-        std::fs::write(&path, "LUT_3D_SIZE 2\n")?;
-        embedded_lut(name, &cache).context("embedded LUT not rewritten")?;
-        assert_eq!(std::fs::read_to_string(&path)?, content);
-        assert_eq!(embedded_lut("sony_slog_to_rec709.cube", &cache), None);
-        std::fs::remove_dir_all(&cache)?;
-        Ok(())
+        assert!(processor.get_profile_lut().is_none());
     }
 
     #[test]
@@ -1360,6 +1326,7 @@ mod tests {
             .apply_grade(
                 crate::FFmpegCommand::new("in.mp4", "out.mp4"),
                 &info(3840, 2160, 0),
+                None,
                 None,
             )
             .build();
