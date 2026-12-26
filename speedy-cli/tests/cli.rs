@@ -143,8 +143,9 @@ fn stabilizing_a_clip_with_sound_warns_that_audio_is_dropped() -> Result<()> {
     Ok(())
 }
 
-/// The mean difference between neighbouring frames, away from the borders.
-fn jitter(video: &Path) -> Result<f64> {
+/// How much a typical frame differs from the next, away from the borders. This is
+/// the median, as vid.stab can miss the motion of a few frames in any run.
+fn jitter(video: &Path) -> Result<u64> {
     const FRAME: usize = 160 * 120;
     let run = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
@@ -154,12 +155,13 @@ fn jitter(video: &Path) -> Result<f64> {
         .output()?;
     let frames: Vec<_> = run.stdout.chunks_exact(FRAME).collect();
     ensure!(frames.len() > 20, "{log}", log = stderr(&run));
-    let differences: u64 = frames
+    let difference = |(&a, &b): (&u8, &u8)| u64::from(a.abs_diff(b));
+    let mut steps: Vec<u64> = frames
         .windows(2)
-        .flat_map(|pair| pair[0].iter().zip(pair[1]))
-        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
-        .sum();
-    Ok(differences as f64 / ((frames.len() - 1) * FRAME) as f64)
+        .map(|pair| pair[0].iter().zip(pair[1]).map(difference).sum())
+        .collect();
+    steps.sort_unstable();
+    Ok(steps[steps.len() / 2])
 }
 
 #[test]
@@ -180,7 +182,7 @@ fn stabilizing_steadies_a_shaky_clip() -> Result<()> {
         jitter(&dir.join("shaky.mp4"))?,
         jitter(&dir.join("out.mp4"))?,
     );
-    assert!(after < before / 4.0, "{before} before, {after} after");
+    assert!(after < before / 4, "{before} before, {after} after");
     Ok(())
 }
 
