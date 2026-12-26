@@ -137,6 +137,9 @@ fn stabilizing_a_clip_with_sound_warns_that_audio_is_dropped() -> Result<()> {
     let run = speedy(dir.path(), &["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])?;
     let log = stderr(&run);
     assert!(log.contains("audio will be dropped"), "{log}");
+    assert!(run.status.success(), "{log}");
+    let video = speedy_core::get_video_info(dir.path().join("out.mp4"))?;
+    assert_eq!((video.width, video.has_audio), (128, false));
     Ok(())
 }
 
