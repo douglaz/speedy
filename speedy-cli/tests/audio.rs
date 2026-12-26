@@ -61,6 +61,8 @@ fn clip(dir: &Path, name: &str, flash: f64, audio: &[&str]) -> Result<()> {
 }
 
 fn flashes(dir: &Path, name: &str) -> Result<Vec<f64>> {
+    // The filter repeats or drops frames, so that their index gives their time.
+    let by_time = format!("fps={FPS}:start_time=0,scale=2:2,format=gray");
     let frames = output(
         dir,
         "ffmpeg",
@@ -71,7 +73,7 @@ fn flashes(dir: &Path, name: &str) -> Result<Vec<f64>> {
             name,
             "-an",
             "-vf",
-            "scale=2:2,format=gray",
+            &by_time,
             "-threads:v",
             "1",
             "-f",
@@ -436,12 +438,12 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
 fn sound_stays_in_sync_when_the_first_pictures_are_unusable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
-    let picture = "color=black:s=96x64:r=60:d=2,drawbox=c=white:t=fill:enable='between(t,1.4,1.6)'";
+    let picture = "color=black:s=96x64:r=30:d=2,drawbox=c=white:t=fill:enable='between(t,1.4,1.6)'";
     let sound = "sine=f=600:d=0.5,adelay=1400,apad=whole_dur=2";
     ffmpeg(
         dir,
         &format!(
-            "-v error -f lavfi -i {picture} -f lavfi -i {sound} -c:v libx264 -g 60 -sc_threshold 0 -threads:v 1 -c:a mp2 all.ts"
+            "-v error -f lavfi -i {picture} -f lavfi -i {sound} -c:v libx264 -g 30 -sc_threshold 0 -threads:v 1 -c:a mp2 all.ts"
         ),
     )?;
     // Drop the first keyframe: the next one is a second later.
