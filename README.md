@@ -89,8 +89,8 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   silent. There is no audio track if no clip has a usable one, or if encoding
   with sound fails. FFmpeg 8.1 and later fail if most of a track is damaged;
   older versions leave only the damaged part silent.
-- Below half speed, the sound is early: about 0.1 s at quarter speed, and more at
-  slower speeds.
+- At half speed and slower, the sound is early: by up to about 0.1 s down to
+  quarter speed, and more below that.
 - Stabilized output keeps its sound, from the first picture on. If the sound
   cannot be used, or the output format cannot hold it, the video is silent, with
   a warning.
