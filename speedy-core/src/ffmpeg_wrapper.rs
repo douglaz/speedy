@@ -8,6 +8,15 @@ use std::thread;
 
 use crate::color::filter_quote;
 
+/// `ffmpeg` or `ffprobe`, cut off from our standard input. While it encodes,
+/// FFmpeg reads one-letter commands from there, terminal or not, and a `q` ends
+/// the output early with exit status 0.
+pub(crate) fn tool(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null());
+    command
+}
+
 /// FFmpeg command builder with fluent interface
 #[derive(Debug, Clone)]
 pub struct FFmpegCommand {
@@ -464,7 +473,7 @@ impl FFmpegCommand {
 
     /// Build the FFmpeg command
     pub fn build(&self) -> Command {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = tool("ffmpeg");
 
         // Run from the configured working directory, if any.
         if let Some(ref dir) = self.working_dir {
@@ -752,7 +761,7 @@ pub fn is_mp4_family(path: &Path) -> bool {
 
 /// Check if FFmpeg is available and return version info
 pub fn check_ffmpeg() -> Result<String> {
-    let output = Command::new("ffmpeg")
+    let output = tool("ffmpeg")
         .arg("-version")
         .output()
         .context("FFmpeg not found. Please install FFmpeg.")?;
@@ -778,7 +787,7 @@ pub(crate) fn absolutize(path: &Path) -> PathBuf {
 
 /// Get video metadata using ffprobe
 pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
-    let output = Command::new("ffprobe")
+    let output = tool("ffprobe")
         .args([
             "-v",
             "quiet",

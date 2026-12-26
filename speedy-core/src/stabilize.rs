@@ -20,10 +20,9 @@
 
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::FFmpegCommand;
-use crate::ffmpeg_wrapper::{absolutize, is_mp4_family};
+use crate::ffmpeg_wrapper::{absolutize, is_mp4_family, tool};
 
 /// Tunables for the two `vidstab` passes.
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +79,7 @@ fn work_dir(path: &Path) -> Option<&Path> {
 /// container-agnostic and fast — unlike `nb_frames`, which Matroska does not
 /// populate (our stabilization intermediates are `.mkv`).
 pub fn frame_count(path: &Path) -> Option<u64> {
-    let output = Command::new("ffprobe")
+    let output = tool("ffprobe")
         .args([
             "-v",
             "error",
@@ -121,7 +120,7 @@ pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -
         {
             log::debug!("could not remove stale trf {trf}: {e}", trf = trf.display());
         }
-        let mut command = Command::new("ffmpeg");
+        let mut command = tool("ffmpeg");
         if let Some(dir) = work_dir(trf) {
             command.current_dir(dir);
         }
@@ -233,7 +232,7 @@ pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
     std::fs::write(&list, &body)?;
 
     let output_abs = absolutize(output);
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = tool("ffmpeg");
     cmd.current_dir(dir).args([
         "-y",
         "-hide_banner",

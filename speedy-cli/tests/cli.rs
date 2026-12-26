@@ -164,3 +164,48 @@ fn stabilization_ignores_a_planted_temp_dir() -> Result<()> {
     assert_eq!(std::fs::read_dir(&tmp)?.count(), 1);
     Ok(())
 }
+
+/// Runs speedy with scripts named `ffmpeg` and `ffprobe` first on `PATH`: they
+/// run the shell code `hook`, then the real program. The code sees the last
+/// argument, usually the output path, as `$last`.
+#[cfg(unix)]
+fn hooked(dir: &Path, hook: &str) -> Result<Command> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var("PATH")?;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    for name in ["ffmpeg", "ffprobe"] {
+        let script =
+            format!("#!/bin/sh\nfor last; do :; done\n{hook}\nPATH='{path}'\nexec {name} \"$@\"\n");
+        std::fs::write(bin.join(name), script)?;
+        std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(0o755))?;
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_speedy"));
+    command
+        .current_dir(dir)
+        .env("PATH", format!("{bin}:{path}", bin = bin.display()));
+    Ok(command)
+}
+
+#[cfg(unix)]
+#[test]
+fn ffmpeg_never_reads_our_standard_input() -> Result<()> {
+    use std::io::Seek;
+    let dir = clips()?;
+    let dir = dir.path();
+    std::fs::write(dir.join("list"), "b.mov\nq.mov\n")?;
+    for args in [
+        &["-i", "a.mp4", "-o", "out.mp4", "--speed", "2"][..],
+        &["-i", "a.mp4", "b.mp4", "-o", "out.mp4", "--stabilize"],
+    ] {
+        // The child shares the file offset, so it shows what anyone read.
+        let mut list = std::fs::File::open(dir.join("list"))?;
+        let run = hooked(dir, "cat >/dev/null")?
+            .args(args)
+            .stdin(list.try_clone()?)
+            .output()?;
+        assert!(run.status.success(), "{args:?}: {log}", log = stderr(&run));
+        assert_eq!(list.stream_position()?, 0, "{args:?} read the list");
+    }
+    Ok(())
+}

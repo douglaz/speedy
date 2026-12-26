@@ -3,7 +3,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::path::{Path, PathBuf};
 
 use crate::color::{self, HdrGrade, SourceYuv};
-use crate::ffmpeg_wrapper::absolutize;
+use crate::ffmpeg_wrapper::{absolutize, tool};
 use crate::stabilize::{self, VidstabParams};
 use crate::{
     ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, VideoInfo, WorkingColor,
@@ -1032,7 +1032,7 @@ fn probe_target_fps(path: &Path, default: f64) -> String {
 /// rational (`num > 0 && den > 0`); otherwise `None`.
 fn probe_stream_rate(path: &Path, entry: &str) -> Option<String> {
     let show_entries = format!("stream={entry}");
-    let rate = std::process::Command::new("ffprobe")
+    let rate = tool("ffprobe")
         .args([
             "-v",
             "error",
