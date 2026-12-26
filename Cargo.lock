@@ -457,6 +457,7 @@ dependencies = [
  "libc",
  "log",
  "regex",
+ "rustix",
  "same-file",
  "tempfile",
 ]

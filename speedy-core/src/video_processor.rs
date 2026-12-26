@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::fs::{OpenOptions, Permissions};
+use std::fs::{Metadata, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -679,9 +679,9 @@ impl VideoProcessor {
     }
 
     /// Check that the output path is free, or a regular file that is safe to
-    /// replace, and return the permissions of that file. Inputs are compared as
+    /// replace, and return the metadata of that file. Inputs are compared as
     /// files, not as names, so `..`, symlinks and hard links are caught too.
-    fn check_output(&self) -> Result<Option<Permissions>> {
+    fn check_output(&self) -> Result<Option<Metadata>> {
         let path = &self.output_path;
         let output = path.display();
         ensure!(
@@ -739,7 +739,7 @@ impl VideoProcessor {
         options
             .open(path)
             .with_context(|| format!("No write access to the existing output {output}"))?;
-        Ok(Some(permissions))
+        Ok(Some(existing))
     }
 
     /// Create the directory this run encodes into, removed again when dropped,
@@ -763,8 +763,8 @@ impl VideoProcessor {
     /// Move the finished encode to the output path in one step.
     fn publish(&self, finished: &Path) -> Result<()> {
         // Look again: the encode may have taken hours.
-        if let Some(permissions) = self.check_output()? {
-            std::fs::set_permissions(finished, permissions)
+        if let Some(old) = self.check_output()? {
+            copy_access(&self.output_path, &old, finished)
                 .context("Failed to copy the permissions of the old output")?;
         }
         std::fs::rename(finished, &self.output_path).with_context(|| {
@@ -1260,6 +1260,95 @@ fn private_temp_dir(prefix: &str, parent: &Path) -> Result<TempDir> {
     })
 }
 
+/// Let the same accounts use `new` as the file `old_path` that it is about to
+/// replace, or only its owner if that is not possible: never more accounts.
+/// `new` still has to be out of reach of others.
+fn copy_access(old_path: &Path, old: &Metadata, new: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        // Some mounts show every file with one mode and owner, and refuse this.
+        let set_mode = |mode: u32| {
+            if std::fs::metadata(new)?.mode() & 0o777 == mode {
+                return Ok(());
+            }
+            std::fs::set_permissions(new, PermissionsExt::from_mode(mode))
+        };
+        let output = old_path.display();
+        let ours = std::fs::metadata(new)?;
+        // Only root may give files away.
+        if ours.uid() != old.uid() && chown(new, Some(old.uid()), None).is_err() {
+            log::warn!("{output} belonged to another user; the new one belongs to you");
+        }
+        let mode = old.mode() & 0o777;
+        let same_group = ours.gid() == old.gid() || chown(new, None, Some(old.gid())).is_ok();
+        let copied = same_group
+            && set_mode(mode).is_ok()
+            && copy_acl(old_path, new).is_ok()
+            // If it was closed to someone since `old` was read, do not open it.
+            && std::fs::symlink_metadata(old_path)
+                .is_ok_and(|now| (now.mode(), now.gid()) == (old.mode(), old.gid()));
+        if !copied {
+            log::warn!(
+                "Could not give the new {output} the access rights of the old one; only its owner can open it"
+            );
+            remove_acl(new)?;
+            set_mode(mode & 0o700)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = old_path;
+        std::fs::set_permissions(new, old.permissions())
+    }
+}
+
+/// The access control list of a file, where Linux keeps it.
+#[cfg(target_os = "linux")]
+const ACL: &str = "system.posix_acl_access";
+
+/// Give `new` the access control list of `old`, or none if that has none: it may
+/// have got one from the defaults of its directory.
+#[cfg(target_os = "linux")]
+fn copy_acl(old: &Path, new: &Path) -> std::io::Result<()> {
+    use rustix::{fs, io::Errno};
+    // The most that Linux allows.
+    let mut acl = vec![0; 65536];
+    match fs::getxattr(old, ACL, &mut acl[..]) {
+        Ok(length) => Ok(fs::setxattr(
+            new,
+            ACL,
+            &acl[..length],
+            fs::XattrFlags::empty(),
+        )?),
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => remove_acl(new),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_acl(path: &Path) -> std::io::Result<()> {
+    use rustix::{fs, io::Errno};
+    // Look first: a mount may refuse any change, even one that changes nothing.
+    match fs::getxattr_query(path, ACL) {
+        Ok(_) => Ok(fs::removexattr(path, ACL)?),
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Not implemented for the lists of other systems.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn copy_acl(_old: &Path, _new: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn remove_acl(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Validate a speed multiplier. `1.0` (no-op) is fine; otherwise it must be
 /// finite and positive, or `setpts` becomes inf/NaN and the audio `atempo`
 /// chaining loop can spin forever.
@@ -1341,6 +1430,71 @@ fn common_dimensions(infos: &[VideoInfo], auto_rotate: bool) -> (u32, u32) {
 mod tests {
     use super::*;
     use crate::VideoInfo;
+
+    /// One entry more than the mode can say: user 1 may not read the file, which
+    /// all others may.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replacement_opens_to_nobody_new() -> Result<()> {
+        use rustix::{fs, io::Errno};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, rights, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 0, 1),
+            (0x04, 4, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(rights.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let read = |path: &Path| {
+            let mut found = vec![0; 256];
+            let length = fs::getxattr(path, ACL, &mut found[..])?;
+            found.truncate(length);
+            Ok::<_, Errno>(found)
+        };
+        std::fs::write(&old, "")?;
+        std::fs::write(&new, "")?;
+        if let Err(Errno::OPNOTSUPP) = fs::setxattr(&old, ACL, &acl, fs::XattrFlags::empty()) {
+            eprintln!("skipped: no access lists on this file system");
+            return Ok(());
+        }
+        copy_access(&old, &old.metadata()?, &new)?;
+        assert_eq!(read(&new)?, acl);
+        assert_eq!(new.metadata()?.permissions().mode() & 0o777, 0o644);
+
+        // Closed since `stale` was read: only the owner may open the new one.
+        std::fs::remove_file(&new)?;
+        std::fs::write(&new, "")?;
+        let stale = old.metadata()?;
+        let mut closed = acl.clone();
+        for rights in [22, 30, 38] {
+            closed[rights] = 0;
+        }
+        closed[14] = 4;
+        fs::setxattr(&old, ACL, &closed, fs::XattrFlags::empty())?;
+        copy_access(&old, &stale, &new)?;
+        assert_eq!(read(&new), Err(Errno::NODATA));
+        assert_eq!(new.metadata()?.permissions().mode() & 0o777, 0o600);
+        // The same without a list.
+        fs::removexattr(&old, ACL)?;
+        std::fs::set_permissions(&old, PermissionsExt::from_mode(0o600))?;
+        copy_access(&old, &stale, &new)?;
+        assert_eq!(new.metadata()?.permissions().mode() & 0o777, 0o600);
+
+        // One that the new file got from its directory goes.
+        fs::setxattr(&new, ACL, &acl, fs::XattrFlags::empty())?;
+        std::fs::set_permissions(&old, PermissionsExt::from_mode(0o640))?;
+        copy_access(&old, &old.metadata()?, &new)?;
+        assert_eq!(read(&new), Err(Errno::NODATA));
+        assert_eq!(new.metadata()?.permissions().mode() & 0o777, 0o640);
+        Ok(())
+    }
 
     fn info(width: u32, height: u32, rotation: i32) -> VideoInfo {
         VideoInfo {

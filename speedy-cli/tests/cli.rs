@@ -327,6 +327,30 @@ fn a_finished_video_that_cannot_be_moved_is_kept() -> Result<()> {
     Ok(())
 }
 
+/// A new file gets our main group, whose members the old one may shut out.
+#[cfg(unix)]
+#[test]
+fn a_replaced_output_keeps_its_group() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let dir = clips()?;
+    let out = dir.path().join("out.mp4");
+    std::fs::write(&out, "old")?;
+    let main = out.metadata()?.gid();
+    let groups = Command::new("id").arg("-G").output()?.stdout;
+    let Some(other) = String::from_utf8(groups)?
+        .split_whitespace()
+        .filter_map(|id| id.parse().ok())
+        .find(|&id| id != main && chown(&out, None, Some(id)).is_ok())
+    else {
+        eprintln!("skipped: we are in one group only");
+        return Ok(());
+    };
+    let run = speedy(dir.path(), &["-i", "a.mp4", "-o", "out.mp4"])?;
+    assert!(run.status.success(), "{log}", log = stderr(&run));
+    assert_eq!(out.metadata()?.gid(), other);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn a_failed_or_interrupted_run_leaves_the_output_alone() -> Result<()> {
