@@ -307,6 +307,46 @@ fn a_failed_or_interrupted_stabilized_run_leaves_the_output_alone() -> Result<()
     assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"])
 }
 
+/// Counting the frames of a long clip takes a while. The signal goes to speedy
+/// alone, as from `kill`, so nothing else ends the `ffprobe`.
+#[cfg(unix)]
+#[test]
+fn an_interrupt_ends_a_running_ffprobe() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let clips = clips()?;
+    let dir = clips.path();
+    let (out, started) = (dir.join("out"), dir.join("started"));
+    std::fs::create_dir(&out)?;
+    // The count of the frames to expect, then that of the encoded ones.
+    for counted in ["*/graded_0.mkv", "*/out/*"] {
+        let _ = std::fs::remove_file(&started);
+        let hook = format!(
+            "case \"$*\" in *-count_packets*{counted}) echo $$ >'{started}.new'; mv '{started}.new' '{started}'; exec sleep 20;; esac",
+            started = started.display()
+        );
+        let mut child = hooked(dir, &hook)?
+            .args(["-i", "a.mp4", "-o", "out/out.mp4", "--stabilize"])
+            .spawn()?;
+        while !started.exists() && child.try_wait()?.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let signalled = Instant::now();
+        let kill = format!("kill -INT {pid}", pid = child.id());
+        Command::new("sh").args(["-c", &kill]).status()?;
+        let status = child.wait()?;
+        let took = signalled.elapsed();
+        assert!(!status.success(), "{counted}: {status}");
+        assert!(took < Duration::from_secs(10), "{counted}: took {took:?}");
+        assert_eq!(names(&out)?, [""; 0], "{counted}");
+        let probe = std::fs::read_to_string(&started)?;
+        let alive = Command::new("sh")
+            .args(["-c", &format!("kill -0 {probe}")])
+            .output()?;
+        assert!(!alive.status.success(), "{counted}: ffprobe still runs");
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn an_output_that_is_not_a_plain_file_is_refused() -> Result<()> {

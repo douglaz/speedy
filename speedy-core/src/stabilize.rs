@@ -21,7 +21,9 @@
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-use crate::ffmpeg_wrapper::{absolutize, ensure_not_interrupted, is_mp4_family, run, tool};
+use crate::ffmpeg_wrapper::{
+    absolutize, capture, ensure_not_interrupted, is_mp4_family, run, tool,
+};
 use crate::{FFmpegCommand, RateControl};
 
 /// Tunables for the two `vidstab` passes.
@@ -72,27 +74,30 @@ fn work_dir(path: &Path) -> Option<&Path> {
 }
 
 /// Count the video frames in a file by counting demuxed packets, or `None` when
-/// the file is missing/unreadable (e.g. a truncated file from a crashed encode).
+/// the file is missing/unreadable (e.g. a truncated file from a crashed encode)
+/// or [`interrupt_flag`](crate::interrupt_flag) is set: this reads the whole
+/// file, which takes a while for a long one.
 ///
 /// Counting packets (one per coded frame for the codecs used here) is
 /// container-agnostic and fast — unlike `nb_frames`, which Matroska does not
 /// populate (our stabilization intermediates are `.mkv`).
 pub fn frame_count(path: &Path) -> Option<u64> {
-    let output = tool("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-count_packets",
-            "-show_entries",
-            "stream=nb_read_packets",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
+    let output = capture(
+        tool("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_packets",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path),
+    )
+    .ok()?;
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
@@ -187,8 +192,8 @@ pub fn transform(
             cmd = cmd.threads(threads);
         }
         let ran = cmd.execute(|_, _| {});
-        ensure_not_interrupted()?;
         let got = frame_count(&output_abs);
+        ensure_not_interrupted()?;
         if ran.is_ok() && want.is_some() && got == want {
             return Ok(());
         }

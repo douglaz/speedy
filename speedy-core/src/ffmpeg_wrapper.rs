@@ -1,11 +1,11 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use regex::Regex;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::color::filter_quote;
@@ -37,6 +37,33 @@ pub(crate) fn tool(program: &str) -> Command {
 pub(crate) fn run(command: &mut Command) -> Result<ExitStatus> {
     ensure_not_interrupted()?;
     Running(command.spawn()?).wait()
+}
+
+/// Like [`Command::output`], but also ended by [`interrupt_flag`].
+pub(crate) fn capture(command: &mut Command) -> Result<Output> {
+    ensure_not_interrupted()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = Running(command.spawn()?);
+    let stdout = read_all(child.0.stdout.take());
+    let stderr = read_all(child.0.stderr.take());
+    let status = child.wait();
+    let (stdout, stderr) = (stdout.join(), stderr.join());
+    Ok(Output {
+        status: status?,
+        stdout: stdout.map_err(|_| anyhow!("The stdout reader panicked"))??,
+        stderr: stderr.map_err(|_| anyhow!("The stderr reader panicked"))??,
+    })
+}
+
+/// Read `pipe` to its end on a thread, so that a full pipe never blocks.
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    })
 }
 
 /// A process that is killed, if it still runs, and reaped when dropped, so that
@@ -882,18 +909,19 @@ pub(crate) fn absolutize(path: &Path) -> PathBuf {
 
 /// Get video metadata using ffprobe
 pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
-    let output = tool("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(absolutize(path.as_ref()))
-        .output()
-        .context("Failed to run ffprobe")?;
+    let output = capture(
+        tool("ffprobe")
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(absolutize(path.as_ref())),
+    )
+    .context("Failed to run ffprobe")?;
 
     // ffprobe failed (missing/corrupt file, etc.): don't silently return zeroed
     // metadata, which would feed a bogus 0x0 / 0fps plan into the pipeline.

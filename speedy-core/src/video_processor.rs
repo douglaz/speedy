@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::{TempDir, TempPath};
 
 use crate::color::{self, HdrGrade, SourceYuv};
-use crate::ffmpeg_wrapper::{absolutize, ensure_not_interrupted, tool};
+use crate::ffmpeg_wrapper::{absolutize, capture, ensure_not_interrupted, tool};
 use crate::stabilize::{self, VidstabParams};
 use crate::{
     ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, RateControl, VideoInfo,
@@ -1168,21 +1168,22 @@ fn probe_target_fps(path: &Path, default: f64) -> String {
 /// rational (`num > 0 && den > 0`); otherwise `None`.
 fn probe_stream_rate(path: &Path, entry: &str) -> Option<String> {
     let show_entries = format!("stream={entry}");
-    let rate = tool("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            show_entries.as_str(),
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(absolutize(path))
-        .output()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
+    let rate = capture(
+        tool("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                show_entries.as_str(),
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(absolutize(path)),
+    )
+    .ok()
+    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
 
     if let Some((num, den)) = rate.split_once('/')
         && let (Ok(num), Ok(den)) = (num.parse::<f64>(), den.parse::<f64>())
