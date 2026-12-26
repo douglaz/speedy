@@ -119,6 +119,10 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 Flags you pass override the preset. Presets always produce Rec.709.
 `speedy --list-presets` describes each one.
 
+`mavic4pro-dlog`, `dji` and `gopro` stabilize, and their output has the
+recorded sound, such as wind or voices. Speedy has no option for a silent file;
+`ffmpeg -i out.mp4 -c copy -an silent.mp4` makes one.
+
 ### Log footage and LUTs
 
 DJI's official Rec.709 LUTs for D-Log (Mavic 4 Pro) and D-Log M are built into

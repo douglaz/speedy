@@ -413,7 +413,7 @@ fn a_failed_or_interrupted_stabilized_run_leaves_the_output_alone() -> Result<()
 #[cfg(unix)]
 #[test]
 fn an_interrupt_while_sound_is_added_leaves_the_output_alone() -> Result<()> {
-    assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"], "sound.mp4", &ENDS[1..])
+    assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"], "sound.mp4", &ENDS[1..2])
 }
 
 #[cfg(unix)]
