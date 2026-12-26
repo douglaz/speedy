@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 const FPS: usize = 60;
 const RATE: usize = 48_000;
@@ -200,7 +200,7 @@ fn encode(dir: &Path, inputs: &[&str], extra: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn audio_tracks(dir: &Path) -> Result<String> {
+fn audio_tracks(dir: &Path, name: &str) -> Result<String> {
     let track = output(
         dir,
         "ffprobe",
@@ -213,7 +213,7 @@ fn audio_tracks(dir: &Path) -> Result<String> {
             "stream=sample_rate,channels",
             "-of",
             "csv=p=0",
-            "out.mp4",
+            name,
         ],
     )?;
     Ok(String::from_utf8(track)?.trim().to_string())
@@ -287,7 +287,7 @@ fn stitch_keeps_each_offset_and_sizes_sound_to_the_picture() -> Result<()> {
             &["long.mkv", "silent.mov", "short.mov"],
             &["--speed", speed],
         )?;
-        assert_eq!(audio_tracks(dir)?, "48000,2");
+        assert_eq!(audio_tracks(dir, "out.mp4")?, "48000,2");
         let picture = flashes(dir, "out.mp4")?;
         let sound = samples(dir, "out.mp4")?;
         assert_sync(&picture, &sound, 2);
@@ -318,7 +318,7 @@ fn stitch_with_no_sound_has_no_audio_track() -> Result<()> {
     let dir = dir.path();
     clip(dir, "silent.mov", 0.6, &[])?;
     encode(dir, &["silent.mov", "silent.mov"], &[])?;
-    assert_eq!(audio_tracks(dir)?, "");
+    assert_eq!(audio_tracks(dir, "out.mp4")?, "");
     assert_eq!(flashes(dir, "out.mp4")?.len(), 2);
     Ok(())
 }
@@ -369,7 +369,7 @@ fn stitch_retimes_sound_even_when_the_first_clip_is_silent() -> Result<()> {
         let mut args = vec!["--speed", "2"];
         args.extend_from_slice(color);
         encode(dir, &["silent.mkv", "late.mov"], &args)?;
-        assert_eq!(audio_tracks(dir)?, "48000,2");
+        assert_eq!(audio_tracks(dir, "out.mp4")?, "48000,2");
         let sound = samples(dir, "out.mp4")?;
         assert_sync(&flashes(dir, "out.mp4")?, &sound, 1);
         assert_quiet(&sound, 0.05, 0.95);
@@ -377,6 +377,117 @@ fn stitch_retimes_sound_even_when_the_first_clip_is_silent() -> Result<()> {
             let info = speedy_core::get_video_info(dir.join("out.mp4"))?;
             assert_eq!(info.color_space.as_deref(), Some("bt2020nc"));
         }
+    }
+    Ok(())
+}
+
+/// None of these may stop a stitch: it worked while stitches were silent.
+#[test]
+fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let tone = ["-f", "lavfi", "-i", "sine=f=600:d=0.5,adelay=800"];
+    clip(
+        dir,
+        "good.mov",
+        0.8,
+        &["-itsoffset", "0.25", "-f", "lavfi", "-i", tone[3]],
+    )?;
+    let copy = |options: &[&str], name| {
+        let mut args = vec!["-v", "error", "-i", "good.mov"];
+        args.extend_from_slice(options);
+        args.push(name);
+        output(dir, "ffmpeg", &args)
+    };
+    copy(&["-c", "copy", "-bsf:a", "noise=drop=1"], "empty.mkv")?;
+    copy(&["-c:v", "copy", "-c:a", "flac"], "flac.mkv")?;
+    copy(&["-c:v", "copy", "-an"], "raw.h264")?;
+    let mut unknown = std::fs::read(dir.join("flac.mkv"))?;
+    let codec = unknown.windows(6).position(|id| id == b"A_FLAC");
+    unknown[codec.context("no codec ID")?..][..6].copy_from_slice(b"A_NONE");
+    std::fs::write(dir.join("unknown.mkv"), unknown)?;
+
+    for (first, out, tracks) in [
+        ("empty.mkv", "out.mp4", "48000,2"),
+        ("unknown.mkv", "out.mp4", "48000,2"),
+        ("raw.h264", "out.mp4", ""),
+        ("good.mov", "out.h264", ""),
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_speedy"))
+            .current_dir(dir)
+            .args(["-i", first, "good.mov", "-o", out])
+            .output()?;
+        let log = String::from_utf8_lossy(&run.stderr);
+        ensure!(run.status.success(), "{first} to {out}: {log}");
+        assert!(log.contains("WARN"), "{first} to {out}: {log}");
+        assert_eq!(audio_tracks(dir, out)?, tracks, "{first} to {out}");
+        if !tracks.is_empty() {
+            let flash = flashes(dir, out)?.split_off(1);
+            assert_sync(&flash, &samples(dir, out)?, 1);
+        }
+    }
+    Ok(())
+}
+
+/// A recording that was cut between two keyframes starts with pictures that
+/// cannot be decoded, but its sound is complete.
+#[test]
+fn sound_stays_in_sync_when_the_first_pictures_are_unusable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let picture = "color=black:s=96x64:r=60:d=2,drawbox=c=white:t=fill:enable='between(t,1.4,1.6)'";
+    let sound = "sine=f=600:d=0.5,adelay=1400,apad=whole_dur=2";
+    output(
+        dir,
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            picture,
+            "-f",
+            "lavfi",
+            "-i",
+            sound,
+            "-c:v",
+            "libx264",
+            "-g",
+            "60",
+            "-sc_threshold",
+            "0",
+            "-threads:v",
+            "1",
+            "-c:a",
+            "mp2",
+            "all.ts",
+        ],
+    )?;
+    // Drop the first keyframe: the next one is a second later.
+    output(
+        dir,
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-copyts",
+            "-i",
+            "all.ts",
+            "-c",
+            "copy",
+            "-bsf:v",
+            "noise=drop='lt(n,6)'",
+            "cut.ts",
+        ],
+    )?;
+    for (inputs, speed) in [(&["cut.ts", "cut.ts"][..], "1"), (&["cut.ts"], "2")] {
+        encode(dir, inputs, &["--speed", speed])?;
+        assert_sync(
+            &flashes(dir, "out.mp4")?,
+            &samples(dir, "out.mp4")?,
+            inputs.len(),
+        );
     }
     Ok(())
 }

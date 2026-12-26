@@ -129,9 +129,11 @@ pub(crate) struct StitchAudio {
     pub duration: f64,
 }
 
-fn audio_pts(offset: f64) -> String {
-    format!("asetpts=PTS-STARTPTS+({offset})/TB")
-}
+/// Make samples follow their timestamps, from zero on. By default a hole has to
+/// reach 100 ms before it is filled.
+const SYNC_AUDIO: &str = "aresample=async=1:min_hard_comp=0.03:first_pts=0";
+/// The format that stitched clips share.
+const STITCH_AUDIO: &str = "aresample=48000,aformat=channel_layouts=stereo";
 
 /// FFmpeg command builder with fluent interface
 #[derive(Debug, Clone)]
@@ -341,14 +343,10 @@ impl FFmpegCommand {
         self
     }
 
-    /// Rebase the earlier stream to zero before applying the speed change.
-    pub(crate) fn align_audio_start(self, offset: f64) -> Self {
-        let video_delay = (-offset).max(0.0);
-        self.video_filter(&format!("setpts=PTS-STARTPTS+{video_delay}/TB"))
-            .audio_filter(&format!(
-                "{pts},aresample=async=1:first_pts=0",
-                pts = audio_pts(offset.max(0.0))
-            ))
+    /// Fill the time before the sound starts, and holes in it, with silence:
+    /// `atempo` counts samples and ignores timestamps.
+    pub(crate) fn pad_audio_start(self) -> Self {
+        self.audio_filter(SYNC_AUDIO)
     }
 
     /// Set video speed (affects both video and audio).
@@ -675,9 +673,8 @@ impl FFmpegCommand {
                     let duration = clip.duration;
                     let source = match clip.offset {
                         Some(offset) => format!(
-                            "[{i}:a]{pts},aresample=48000:async=1:first_pts=0,\
-                             aformat=channel_layouts=stereo,apad=whole_dur={duration}",
-                            pts = audio_pts(offset)
+                            "[{i}:a]asetpts=PTS-STARTPTS+({offset})/TB,{SYNC_AUDIO},\
+                             {STITCH_AUDIO},apad=whole_dur={duration}"
                         ),
                         None => "anullsrc=r=48000:cl=stereo".to_string(),
                     };
@@ -945,6 +942,19 @@ pub fn is_mp4_family(path: &Path) -> bool {
     )
 }
 
+/// Whether a file with `path`'s extension can hold the picture and, with
+/// FFmpeg's defaults, 48 kHz stereo sound. Raw streams and image formats hold
+/// one picture track only, and 3GP gets a telephone codec.
+pub(crate) fn holds_sound(path: &Path) -> bool {
+    const SILENT: [&str; 18] = [
+        "h264", "264", "avc", "h265", "265", "hevc", "h266", "266", "vvc", "obu", "ivf", "m1v",
+        "m2v", "y4m", "gif", "apng", "3gp", "3g2",
+    ];
+    !path
+        .extension()
+        .is_some_and(|ext| SILENT.iter().any(|silent| ext.eq_ignore_ascii_case(silent)))
+}
+
 /// Check if FFmpeg is available and return version info
 pub fn check_ffmpeg() -> Result<String> {
     let output = tool("ffmpeg")
@@ -1099,6 +1109,39 @@ fn stream_duration(stream: &serde_json::Value, start: Option<f64>) -> Option<f64
         })
 }
 
+/// The timestamp of the first picture that can be decoded. The start time of the
+/// stream does not tell: a recording can begin between two keyframes.
+pub(crate) fn first_picture(path: &Path) -> Result<f64> {
+    let options = "-map 0:v:0 -frames:v 1 -enc_time_base:v 1:90000";
+    first_timestamp(path, &options.split(' ').collect::<Vec<_>>())
+}
+
+/// The timestamp of the first sound. Fails if the first part of the track cannot
+/// be decoded and converted for a stitch.
+pub(crate) fn first_sound(path: &Path) -> Result<f64> {
+    let options = ["-map", "0:a:0", "-frames:a", "100", "-af", STITCH_AUDIO];
+    first_timestamp(path, &options)
+}
+
+fn first_timestamp(path: &Path, options: &[&str]) -> Result<f64> {
+    let output = capture(
+        tool("ffmpeg")
+            .args(["-v", "error", "-copyts", "-i"])
+            .arg(absolutize(path))
+            .args(options)
+            .args(["-f", "framecrc", "-"]),
+    )?;
+    ensure!(output.status.success(), "it cannot be decoded");
+    // "#tb 0: 1/90000", more such lines, then "0, DTS, PTS, ..." for each frame.
+    let list = String::from_utf8_lossy(&output.stdout);
+    let time_base = list.lines().find_map(|l| l.strip_prefix("#tb 0: 1/"));
+    let frame = list.lines().find(|l| !l.starts_with('#'));
+    let time_base: f64 = time_base.context("no time base")?.trim().parse()?;
+    let pts = frame.and_then(|l| l.split(',').nth(2));
+    let pts: f64 = pts.context("it is empty")?.trim().parse()?;
+    Ok(pts / time_base)
+}
+
 /// Find the picture's span when the container provides no stream duration.
 /// Read packet timestamps without decoding video.
 pub(crate) fn video_duration_from_packets(path: &Path, frame_duration: f64) -> Result<f64> {
@@ -1112,7 +1155,7 @@ pub(crate) fn video_duration_from_packets(path: &Path, frame_duration: f64) -> R
                 "-show_entries",
                 "packet=pts_time,duration_time",
                 "-of",
-                "json",
+                "csv=p=0",
             ])
             .arg(absolutize(path)),
     )?;
@@ -1122,17 +1165,12 @@ pub(crate) fn video_duration_from_packets(path: &Path, frame_duration: f64) -> R
         path = path.display(),
         stderr = String::from_utf8_lossy(&output.stderr).trim()
     );
-    let probe: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let packets = probe["packets"]
-        .as_array()
-        .context("Missing video packet list")?;
-    let (first, end) = packets
-        .iter()
-        .filter_map(|p| {
-            Some((
-                seconds(&p["pts_time"])?,
-                seconds(&p["duration_time"]).unwrap_or(frame_duration),
-            ))
+    let (first, end) = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(str::parse::<f64>);
+            let pts = fields.next()?.ok()?;
+            Some((pts, fields.next()?.unwrap_or(frame_duration)))
         })
         .fold(
             (f64::INFINITY, f64::NEG_INFINITY),

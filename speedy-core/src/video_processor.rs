@@ -7,7 +7,8 @@ use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{
-    StitchAudio, absolutize, capture, ensure_not_interrupted, tool, video_duration_from_packets,
+    StitchAudio, absolutize, capture, ensure_not_interrupted, first_picture, first_sound,
+    holds_sound, tool, video_duration_from_packets,
 };
 use crate::stabilize::{self, VidstabParams};
 use crate::{
@@ -641,13 +642,7 @@ impl VideoProcessor {
         output: &Path,
     ) -> Result<()> {
         if infos.len() > 1 && infos.iter().any(|info| info.has_audio) {
-            for (path, info) in self.inputs.iter().zip(&mut infos) {
-                if info.video_duration.is_none() {
-                    let fps = probe_video_fps(path, info.fps);
-                    let frame_duration = fps_string_value(&fps).map_or(0.0, f64::recip);
-                    info.video_duration = Some(video_duration_from_packets(path, frame_duration)?);
-                }
-            }
+            self.prepare_stitch_audio(&mut infos)?;
         }
         let info = &infos[0];
         // Probe the first video stream's frame rate specifically, so a file
@@ -687,6 +682,58 @@ impl VideoProcessor {
                 pb_clone.set_message(message);
             }
         })
+    }
+
+    /// Complete what the probe says about the sound and the picture of stitched
+    /// clips. Sound that cannot be used is dropped with a warning, because it
+    /// must not stop the stitch.
+    fn prepare_stitch_audio(&self, infos: &mut [VideoInfo]) -> Result<()> {
+        let mut obstacle = (!holds_sound(&self.output_path)).then(|| {
+            format!(
+                "{output} cannot hold it",
+                output = self.output_path.display()
+            )
+        });
+        for (path, info) in self.inputs.iter().zip(infos.iter_mut()) {
+            if obstacle.is_some() {
+                break;
+            }
+            if info.video_duration.is_none() {
+                let fps = probe_video_fps(path, info.fps);
+                let frame_duration = fps_string_value(&fps).map_or(0.0, f64::recip);
+                match video_duration_from_packets(path, frame_duration) {
+                    Ok(duration) => info.video_duration = Some(duration),
+                    Err(e) => obstacle = Some(format!("{e:#}")),
+                }
+            }
+            if !info.has_audio {
+                continue;
+            }
+            let first = first_picture(path).and_then(|v| Ok((v, first_sound(path)?)));
+            match first {
+                Ok((picture, sound)) => {
+                    // The picture is shorter by what cannot be decoded.
+                    let lost = picture - info.video_start.unwrap_or(picture);
+                    info.video_duration = info.video_duration.map(|d| (d - lost).min(d));
+                    (info.video_start, info.audio_start) = (Some(picture), Some(sound));
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Cannot use the sound of {path}, which will be silent: {e:#}",
+                        path = path.display()
+                    );
+                    info.has_audio = false;
+                }
+            }
+        }
+        ensure_not_interrupted()?;
+        if let Some(obstacle) = obstacle {
+            log::warn!("The sound of the clips will be dropped: {obstacle}");
+            for info in infos {
+                info.has_audio = false;
+            }
+        }
+        Ok(())
     }
 
     /// Check that the output path is free, or a regular file that is safe to
@@ -854,11 +901,8 @@ impl VideoProcessor {
                     .collect::<Result<_>>()?;
                 cmd = cmd.concat_audio(clips);
             }
-        } else if info.has_audio && self.speed_multiplier != 1.0 {
-            let offset = info.audio_offset();
-            if offset != 0.0 {
-                cmd = cmd.align_audio_start(offset);
-            }
+        } else if info.has_audio && self.speed_multiplier != 1.0 && info.audio_offset() != 0.0 {
+            cmd = cmd.pad_audio_start();
         }
 
         // Set threads if specified
