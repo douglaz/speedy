@@ -36,20 +36,33 @@ pub(crate) fn tool(program: &str) -> Command {
 /// Run `command` to its end, or until [`interrupt_flag`] is set.
 pub(crate) fn run(command: &mut Command) -> Result<ExitStatus> {
     ensure_not_interrupted()?;
-    wait(&mut command.spawn()?)
+    Running(command.spawn()?).wait()
 }
 
-fn wait(child: &mut Child) -> Result<ExitStatus> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+/// A process that is killed, if it still runs, and reaped when dropped, so that
+/// no way out of a run can leave it behind.
+struct Running(Child);
+
+impl Running {
+    /// Wait for the process to end, or until [`interrupt_flag`] is set. Either
+    /// way it is gone afterwards.
+    fn wait(mut self) -> Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            ensure_not_interrupted()?;
+            thread::sleep(Duration::from_millis(50));
         }
-        if INTERRUPTED.load(Ordering::SeqCst) {
-            child.kill()?;
-            child.wait()?;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Both do nothing for a process that `wait` has seen the end of.
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+            log::warn!("Could not stop process {pid}: {e}", pid = self.0.id());
         }
-        ensure_not_interrupted()?;
-        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -734,10 +747,11 @@ impl FFmpegCommand {
         log::debug!("Raw command: {}", cmd_string);
 
         ensure_not_interrupted()?;
-        let mut child = cmd.spawn().context("Failed to spawn FFmpeg process")?;
+        let mut child = Running(cmd.spawn().context("Failed to spawn FFmpeg process")?);
 
         // Set up progress monitoring
         let stderr = child
+            .0
             .stderr
             .take()
             .ok_or_else(|| anyhow::anyhow!("Failed to capture stderr"))?;
@@ -794,7 +808,7 @@ impl FFmpegCommand {
         });
 
         // Process progress updates
-        thread::spawn(move || {
+        let progress_thread = thread::spawn(move || {
             while let Ok((progress, _message)) = rx.recv() {
                 if progress > 0.0 {
                     progress_callback(progress, format!("Processing: {:.1}%", progress));
@@ -803,12 +817,17 @@ impl FFmpegCommand {
         });
 
         // Wait for FFmpeg to complete
-        let status = wait(&mut child).context("Failed to wait for FFmpeg process")?;
+        let status = child.wait();
 
-        // Wait for reader thread to finish and get all output
+        // Wait for both threads to finish, interrupted or not, and get all
+        // output. FFmpeg is gone, which ends the first and that the second.
         let all_output = reader_thread
             .join()
             .unwrap_or_else(|_| String::from("Failed to get output"));
+        if progress_thread.join().is_err() {
+            log::warn!("The progress callback panicked");
+        }
+        let status = status.context("Failed to wait for FFmpeg process")?;
 
         if !status.success() {
             log::error!("FFmpeg failed with output:\n{}", all_output);
