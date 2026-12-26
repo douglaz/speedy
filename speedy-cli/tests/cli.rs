@@ -143,6 +143,47 @@ fn stabilizing_a_clip_with_sound_warns_that_audio_is_dropped() -> Result<()> {
     Ok(())
 }
 
+/// The mean difference between neighbouring frames, away from the borders.
+fn jitter(video: &Path) -> Result<f64> {
+    const FRAME: usize = 160 * 120;
+    let run = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(video)
+        .args(["-vf", "crop=160:120", "-f", "rawvideo", "-pix_fmt", "gray"])
+        .arg("-")
+        .output()?;
+    let frames: Vec<_> = run.stdout.chunks_exact(FRAME).collect();
+    ensure!(frames.len() > 20, "{log}", log = stderr(&run));
+    let differences: u64 = frames
+        .windows(2)
+        .flat_map(|pair| pair[0].iter().zip(pair[1]))
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+        .sum();
+    Ok(differences as f64 / ((frames.len() - 1) * FRAME) as f64)
+}
+
+#[test]
+fn stabilizing_steadies_a_shaky_clip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let shake = "crop=240:180:x='40+12*sin(n*1.7)':y='30+9*cos(n*2.3)'";
+    let made = Command::new("ffmpeg")
+        .current_dir(dir)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("mandelbrot=s=320x240:r=25:start_scale=0.5:end_scale=0.49")
+        .args(["-t", "1", "-vf", shake, "-pix_fmt", "yuv420p", "shaky.mp4"])
+        .status()?;
+    ensure!(made.success(), "could not generate the clip");
+    let run = speedy(dir, &["-i", "shaky.mp4", "-o", "out.mp4", "--stabilize"])?;
+    assert!(run.status.success(), "{log}", log = stderr(&run));
+    let (before, after) = (
+        jitter(&dir.join("shaky.mp4"))?,
+        jitter(&dir.join("out.mp4"))?,
+    );
+    assert!(after < before / 4.0, "{before} before, {after} after");
+    Ok(())
+}
+
 /// `exec` keeps the shell's pid, so the shell can plant the directory name a
 /// pid-based scheme would use, with a link to someone else's file inside.
 #[cfg(unix)]

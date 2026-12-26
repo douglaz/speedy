@@ -109,8 +109,11 @@ pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -
     // Reference the .trf by filename and run from its directory, so an absolute
     // path with colons/backslashes (e.g. a Windows temp dir) never reaches the
     // filtergraph parser (which mis-parses such paths even when escaped/quoted).
+    //
+    // `normalize` puts out packed RGB. In that, vid.stab up to 1.1.2 finds no
+    // motion, or fails an assertion, as in Ubuntu's build. Luma is all it reads.
     let vf = format!(
-        "normalize=smoothing=0,vidstabdetect=shakiness={shakiness}:accuracy={accuracy}:result={name}",
+        "normalize=smoothing=0,format=yuv444p,vidstabdetect=shakiness={shakiness}:accuracy={accuracy}:result={name}",
         shakiness = params.shakiness,
         accuracy = params.accuracy,
         name = file_name_str(trf),
