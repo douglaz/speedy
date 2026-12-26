@@ -31,3 +31,7 @@ indicatif = { workspace = true }
 
 # CLI support (for ColorProfile ValueEnum)
 clap = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Open flags
+libc = { workspace = true }

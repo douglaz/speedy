@@ -382,6 +382,31 @@ fn an_output_that_is_not_a_plain_file_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// Stands in for another user's 0644 file, which takes root to create: some
+/// write bit is set, but not the one that applies to us.
+#[cfg(unix)]
+#[test]
+fn an_output_we_may_not_write_is_refused() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = clips()?;
+    let dir = dir.path();
+    let out = dir.join("out.mp4");
+    std::fs::write(&out, "precious")?;
+    std::fs::set_permissions(&out, PermissionsExt::from_mode(0o464))?;
+    if std::fs::File::options().write(true).open(&out).is_ok() {
+        eprintln!("skipped: root may write any file");
+        return Ok(());
+    }
+    let before = names(dir)?;
+    let run = speedy(dir, &["-i", "a.mp4", "-o", "out.mp4"])?;
+    let log = stderr(&run);
+    assert_eq!(std::fs::read(&out)?, b"precious", "{log}");
+    assert!(!run.status.success(), "{log}");
+    assert!(log.contains("No write access"), "{log}");
+    assert_eq!(names(dir)?, before);
+    Ok(())
+}
+
 #[test]
 fn leftovers_of_killed_runs_are_not_inputs() -> Result<()> {
     let dir = clips()?;

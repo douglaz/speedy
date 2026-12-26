@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::ffi::OsString;
-use std::fs::Permissions;
+use std::fs::{OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tempfile::{TempDir, TempPath};
@@ -713,6 +713,20 @@ impl VideoProcessor {
         );
         let permissions = existing.permissions();
         ensure!(!permissions.readonly(), "Output {output} is read-only");
+        // Those are the owner's, the group's and the others' rights. Only
+        // opening the file tells ours: a rename needs none, and would replace
+        // a file that someone else keeps in a shared directory.
+        let mut options = OpenOptions::new();
+        options.write(true);
+        // Should it have become a link or a FIFO just now: fail, do not wait.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        options
+            .open(path)
+            .with_context(|| format!("No write access to the existing output {output}"))?;
         Ok(Some(permissions))
     }
 

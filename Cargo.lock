@@ -454,6 +454,7 @@ dependencies = [
  "anyhow",
  "clap",
  "indicatif",
+ "libc",
  "log",
  "regex",
  "same-file",
