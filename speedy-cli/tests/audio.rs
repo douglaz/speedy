@@ -596,8 +596,13 @@ fn sound_stays_in_sync_when_the_first_pictures_are_unusable() -> Result<()> {
             &format!("-v error -copyts -i all.ts -c copy -bsf:v noise=drop='lt(n,5)' {rest}"),
         )?;
     }
-    for (inputs, speed) in [(&["cut.ts"][..], "2"), (&["cut.ts", "cut.ts"], "1")] {
-        encode(dir, inputs, &["--speed", speed])?;
+    for (inputs, args) in [
+        (&["cut.ts"][..], "--speed 2"),
+        (&["cut.ts", "cut.ts"], "--speed 1"),
+        (&["cut.ts"], "--stabilize"),
+        (&["cut.ts", "cut.ts"], "--stabilize --speed 2"),
+    ] {
+        encode(dir, inputs, &words(args))?;
         let picture = flashes(dir, "out.mp4")?;
         assert_sync(&picture, &samples(dir, "out.mp4")?, inputs.len());
     }
