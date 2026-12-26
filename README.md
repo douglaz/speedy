@@ -85,9 +85,11 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 ### Good to know
 
 - Stitching keeps sound in sync with the picture in one 48 kHz stereo track.
-  Clips without sound, or with sound that cannot be decoded, are silent. There is
-  no audio track if no clip has a usable one, or if encoding with sound fails.
-- Below half speed, the sound can be about 0.1 s early.
+  Clips without sound, or with sound that cannot be decoded from its start, are
+  silent. There is no audio track if no clip has a usable one, or if encoding
+  with sound fails, for example because sound is damaged further on.
+- Below half speed, the sound is early: about 0.1 s at quarter speed, and more at
+  slower speeds.
 - Stabilized output is video-only.
 - The output has to be a regular file: links, devices and playlists (`.m3u8`,
   `.mpd`) are refused. The video is first written inside a private
