@@ -278,8 +278,7 @@ theorem audio_video_duration_parity (n : Nat) (r : Rat) (fs : List Rat)
   rw [audioDur_eq, atempo_prod_eq n r fs h]
   simp only [Seg.out]; grind
 
-/-- The same over a whole stitch. speedy drops audio when stitching, so this is what a future audio
-path would have to preserve. -/
+/-- The ideal audio and video durations also agree over a whole stitch. -/
 theorem stitched_audio_video_parity (n : Nat) (r : Rat) (fs : List Rat)
     (h : audioChain n r = some fs) (ds : List Rat) :
     sum (ds.map (audioDur fs)) = total (speedyClips r ds) := by

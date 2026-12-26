@@ -132,14 +132,19 @@ fn names_with_ffmpeg_syntax_are_taken_literally() -> Result<()> {
 }
 
 #[test]
-fn stabilizing_a_clip_with_sound_warns_that_audio_is_dropped() -> Result<()> {
+fn stabilizing_clips_with_sound_warns_that_audio_is_dropped() -> Result<()> {
     let dir = clips()?;
-    let run = speedy(dir.path(), &["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])?;
-    let log = stderr(&run);
-    assert!(log.contains("audio will be dropped"), "{log}");
-    assert!(run.status.success(), "{log}");
-    let video = speedy_core::get_video_info(dir.path().join("out.mp4"))?;
-    assert_eq!((video.width, video.has_audio), (128, false));
+    for inputs in [&["a.mp4"][..], &["a.mp4", "b.mp4"]] {
+        let mut args = vec!["-i"];
+        args.extend_from_slice(inputs);
+        args.extend_from_slice(&["-o", "out.mp4", "--stabilize"]);
+        let run = speedy(dir.path(), &args)?;
+        let log = stderr(&run);
+        assert!(log.contains("audio will be dropped"), "{log}");
+        assert!(run.status.success(), "{log}");
+        let video = speedy_core::get_video_info(dir.path().join("out.mp4"))?;
+        assert_eq!((video.width, video.has_audio), (128, false));
+    }
     Ok(())
 }
 

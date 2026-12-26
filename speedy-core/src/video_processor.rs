@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
-use crate::ffmpeg_wrapper::{absolutize, capture, ensure_not_interrupted, tool};
+use crate::ffmpeg_wrapper::{
+    StitchAudio, absolutize, capture, ensure_not_interrupted, tool, video_duration_from_packets,
+};
 use crate::stabilize::{self, VidstabParams};
 use crate::{
     ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, RateControl, VideoInfo,
@@ -634,10 +636,19 @@ impl VideoProcessor {
     /// The unstabilized route: one ffmpeg command, written to `output`.
     fn encode(
         &self,
-        infos: Vec<VideoInfo>,
+        mut infos: Vec<VideoInfo>,
         profile_lut: Option<&Path>,
         output: &Path,
     ) -> Result<()> {
+        if infos.len() > 1 && infos.iter().any(|info| info.has_audio) {
+            for (path, info) in self.inputs.iter().zip(&mut infos) {
+                if info.video_duration.is_none() {
+                    let fps = probe_video_fps(path, info.fps);
+                    let frame_duration = fps_string_value(&fps).map_or(0.0, f64::recip);
+                    info.video_duration = Some(video_duration_from_packets(path, frame_duration)?);
+                }
+            }
+        }
         let info = &infos[0];
         // Probe the first video stream's frame rate specifically, so a file
         // whose first stream is audio/data does not feed a bogus fps into
@@ -789,6 +800,7 @@ impl VideoProcessor {
             infos = probed.infos.len()
         );
         let info = &probed.infos[0];
+        let has_audio = probed.infos.iter().any(|clip| clip.has_audio);
 
         let stitch_plan = if self.inputs.len() > 1 {
             let infos = &probed.infos;
@@ -799,13 +811,6 @@ impl VideoProcessor {
                 self.inputs.len(),
                 self.output_path
             );
-            // Stitching currently produces a video-only output; warn loudly so
-            // dropped audio is never a silent surprise.
-            if infos.iter().any(|i| i.has_audio) {
-                log::warn!(
-                    "Some input clips have audio, but stitched output is video-only; audio will be dropped"
-                );
-            }
             Some((width, height, total))
         } else {
             None
@@ -830,6 +835,25 @@ impl VideoProcessor {
             cmd = cmd
                 .concat_normalize(width, height, &probed.stitch_fps)
                 .total_duration(total);
+            if has_audio {
+                let fps =
+                    fps_string_value(&probed.stitch_fps).context("Invalid stitch frame rate")?;
+                let clips = self
+                    .inputs
+                    .iter()
+                    .zip(&probed.infos)
+                    .map(|(path, clip)| {
+                        let duration = clip.video_duration.with_context(|| {
+                            format!("Missing picture duration for {path}", path = path.display())
+                        })?;
+                        Ok(StitchAudio {
+                            offset: clip.has_audio.then(|| clip.audio_offset()),
+                            duration: (duration * fps).round().max(1.0) / fps,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                cmd = cmd.concat_audio(clips);
+            }
         } else if info.has_audio && self.speed_multiplier != 1.0 {
             let offset = info.audio_offset();
             if offset != 0.0 {
@@ -864,7 +888,7 @@ impl VideoProcessor {
             self.apply_hdr_grade(cmd, &probed.infos, target_fps)
         } else {
             // Apply the grade: speed, LUT, dehaze, colour, rotation, scaling, etc.
-            Ok(self.apply_grade(cmd, info, target_fps, probed.profile_lut.as_deref()))
+            Ok(self.apply_grade(cmd, has_audio, target_fps, probed.profile_lut.as_deref()))
         }
     }
 
@@ -895,7 +919,11 @@ impl VideoProcessor {
         }
 
         if self.speed_multiplier != 1.0 {
-            cmd = cmd.speed(self.speed_multiplier, info.has_audio, target_fps);
+            cmd = cmd.speed(
+                self.speed_multiplier,
+                infos.iter().any(|clip| clip.has_audio),
+                target_fps,
+            );
         }
         if !self.auto_rotate {
             cmd = cmd.disable_autorotate();
@@ -967,7 +995,7 @@ impl VideoProcessor {
     fn apply_grade(
         &self,
         mut cmd: FFmpegCommand,
-        info: &crate::VideoInfo,
+        has_audio: bool,
         target_fps: Option<&str>,
         profile_lut: Option<&Path>,
     ) -> FFmpegCommand {
@@ -979,7 +1007,7 @@ impl VideoProcessor {
                     speed = self.speed_multiplier
                 );
             }
-            cmd = cmd.speed(self.speed_multiplier, info.has_audio, target_fps);
+            cmd = cmd.speed(self.speed_multiplier, has_audio, target_fps);
         }
 
         // LUT (explicit, else from the colour profile). Run ffmpeg from the
@@ -1116,7 +1144,7 @@ impl VideoProcessor {
             )
         });
         let mut segments = Vec::with_capacity(infos.len());
-        for (i, (clip, info)) in self.inputs.iter().zip(infos).enumerate() {
+        for (i, clip) in self.inputs.iter().enumerate() {
             log::info!(
                 "Clip {n}/{total}: grade + stabilize (two-pass vidstab, smoothing={smoothing})",
                 n = i + 1,
@@ -1137,7 +1165,7 @@ impl VideoProcessor {
             if let Some(threads) = self.threads {
                 cmd = cmd.threads(threads);
             }
-            self.apply_grade(cmd, info, target_fps.as_deref(), profile_lut)
+            self.apply_grade(cmd, false, target_fps.as_deref(), profile_lut)
                 .execute(|_, _| {})?;
             let trf = tmp.path().join(format!("t_{i}.trf"));
             stabilize::detect(&graded, &trf, &params, RETRY_ATTEMPTS)?;
@@ -1609,7 +1637,7 @@ mod tests {
         let built = p
             .apply_grade(
                 crate::FFmpegCommand::new("in.mp4", "out.mp4"),
-                &info(3840, 2160, 0),
+                false,
                 None,
                 None,
             )

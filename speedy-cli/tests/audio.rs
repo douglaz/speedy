@@ -16,6 +16,17 @@ fn output(dir: &Path, program: &str, args: &[&str]) -> Result<Vec<u8>> {
     Ok(run.stdout)
 }
 
+fn onsets(active: impl Iterator<Item = bool>, interval: f64) -> Vec<f64> {
+    let mut previous = false;
+    active
+        .enumerate()
+        .filter_map(|(index, active)| {
+            let was_active = std::mem::replace(&mut previous, active);
+            (active && !was_active).then_some(index as f64 * interval)
+        })
+        .collect()
+}
+
 fn clip(dir: &Path, name: &str, flash: f64, audio: &[&str]) -> Result<()> {
     let picture = format!(
         "color=black:s=96x64:r={FPS}:d=2,drawbox=c=white:t=fill:enable='between(t,{flash},{end})'",
@@ -32,6 +43,10 @@ fn clip(dir: &Path, name: &str, flash: f64, audio: &[&str]) -> Result<()> {
         &picture,
     ];
     args.extend_from_slice(audio);
+    if !audio.is_empty() {
+        // Put audio first so the probe has to select timing by stream type.
+        args.extend_from_slice(&["-map", "1:a", "-map", "0:v"]);
+    }
     args.extend_from_slice(&[
         "-c:v",
         "libx264",
@@ -64,19 +79,8 @@ fn flashes(dir: &Path, name: &str) -> Result<Vec<f64>> {
             "-",
         ],
     )?;
-    Ok(frames
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|frame| frame[0] > 140)
-        .enumerate()
-        .scan(false, |previous, (index, bright)| {
-            let onset = bright && !*previous;
-            *previous = bright;
-            Some(onset.then_some(index as f64 / FPS as f64))
-        })
-        .flatten()
-        .collect())
+    let bright = frames.as_chunks::<4>().0.iter().map(|frame| frame[0] > 140);
+    Ok(onsets(bright, 1.0 / FPS as f64))
 }
 
 fn samples(dir: &Path, name: &str) -> Result<Vec<i16>> {
@@ -111,19 +115,12 @@ fn samples(dir: &Path, name: &str) -> Result<Vec<i16>> {
 
 fn assert_sync(picture: &[f64], sound: &[i16], expected: usize) {
     const WINDOW: usize = RATE / 200;
-    let tones: Vec<_> = sound
+    let loud = sound
         .as_chunks::<WINDOW>()
         .0
         .iter()
-        .map(|window| window.iter().any(|sample| sample.unsigned_abs() > 1000))
-        .enumerate()
-        .scan(false, |previous, (index, loud)| {
-            let onset = loud && !*previous;
-            *previous = loud;
-            Some(onset.then_some((index * WINDOW) as f64 / RATE as f64))
-        })
-        .flatten()
-        .collect();
+        .map(|window| window.iter().any(|sample| sample.unsigned_abs() > 1000));
+    let tones = onsets(loud, WINDOW as f64 / RATE as f64);
     assert_eq!(
         picture.len(),
         expected,
@@ -159,20 +156,227 @@ fn single_clip_retimes_late_audio_with_its_picture() -> Result<()> {
             "sine=f=600:d=0.5",
         ],
     )?;
-    output(
+    let source = speedy_core::get_video_info(dir.join("late.mov"))?;
+    assert_eq!(
+        (
+            source.video_start,
+            source.video_duration,
+            source.audio_start,
+            source.audio_duration
+        ),
+        (Some(0.25), Some(2.0), Some(1.05), Some(0.5))
+    );
+    encode(dir, &["late.mov"], &["--speed", "2"])?;
+    assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    Ok(())
+}
+
+#[test]
+fn single_clip_retimes_sound_that_leads_the_picture() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(
         dir,
-        env!("CARGO_BIN_EXE_speedy"),
+        "early.mov",
+        0.8,
+        &["-f", "lavfi", "-i", "sine=f=600:d=0.5"],
+    )?;
+    encode(dir, &["early.mov"], &["--speed", "2"])?;
+    let info = speedy_core::get_video_info(dir.join("out.mp4"))?;
+    let lead = info.video_start.unwrap_or_default() - info.audio_start.unwrap_or_default();
+    assert!(
+        (lead - 0.125).abs() < 0.025,
+        "sound leads picture by {lead}s"
+    );
+    Ok(())
+}
+
+fn encode(dir: &Path, inputs: &[&str], extra: &[&str]) -> Result<()> {
+    let mut args = vec!["-i"];
+    args.extend_from_slice(inputs);
+    args.extend_from_slice(&["-o", "out.mp4", "--threads", "1"]);
+    args.extend_from_slice(extra);
+    output(dir, env!("CARGO_BIN_EXE_speedy"), &args)?;
+    Ok(())
+}
+
+fn audio_tracks(dir: &Path) -> Result<String> {
+    let track = output(
+        dir,
+        "ffprobe",
         &[
-            "-i",
-            "late.mov",
-            "-o",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=sample_rate,channels",
+            "-of",
+            "csv=p=0",
             "out.mp4",
-            "--speed",
-            "2",
-            "--threads",
-            "1",
         ],
     )?;
-    assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    Ok(String::from_utf8(track)?.trim().to_string())
+}
+
+fn assert_quiet(sound: &[i16], from: f64, to: f64) {
+    let region = &sound[(from * RATE as f64) as usize..(to * RATE as f64) as usize];
+    assert!(
+        region.iter().all(|sample| sample.unsigned_abs() < 200),
+        "expected silence from {from}s to {to}s"
+    );
+}
+
+fn assert_pitch(sound: &[i16], flash: f64, hz: f64) {
+    let start = ((flash + 0.08) * RATE as f64) as usize;
+    let crossings = sound[start..start + RATE / 10]
+        .windows(2)
+        .filter(|pair| pair[0] <= 0 && pair[1] > 0)
+        .count();
+    let measured = crossings as f64 * 10.0;
+    assert!(
+        (measured - hz).abs() < 30.0,
+        "expected {hz} Hz, got {measured} Hz"
+    );
+}
+
+#[test]
+fn stitch_keeps_each_offset_and_sizes_sound_to_the_picture() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(
+        dir,
+        "long.mov",
+        0.6,
+        &[
+            "-itsoffset",
+            "0.85",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=600:r=44100:d=2.5",
+        ],
+    )?;
+    output(
+        dir,
+        "ffmpeg",
+        &[
+            "-v", "error", "-copyts", "-i", "long.mov", "-c", "copy", "long.mkv",
+        ],
+    )?;
+    clip(dir, "silent.mov", 3.0, &[])?;
+    clip(
+        dir,
+        "short.mov",
+        0.9,
+        &[
+            "-itsoffset",
+            "0.05",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=900:r=48000:d=0.6,adelay=1100",
+            "-ac",
+            "2",
+        ],
+    )?;
+
+    for (speed, factor) in [("1", 1.0), ("2", 2.0)] {
+        encode(
+            dir,
+            &["long.mkv", "silent.mov", "short.mov"],
+            &["--speed", speed],
+        )?;
+        assert_eq!(audio_tracks(dir)?, "48000,2");
+        let picture = flashes(dir, "out.mp4")?;
+        let sound = samples(dir, "out.mp4")?;
+        assert_sync(&picture, &sound, 2);
+        for (flash, expected) in picture.iter().zip([0.6, 4.9]) {
+            assert!(
+                (flash - expected / factor).abs() < 0.035,
+                "flashes: {picture:?}"
+            );
+        }
+        let info = speedy_core::get_video_info(dir.join("out.mp4"))?;
+        let picture_length = info.video_duration.unwrap_or_default();
+        assert!(
+            (picture_length - 6.0 / factor).abs() < 0.035,
+            "video duration: {picture_length}"
+        );
+        assert!((sound.len() as f64 / RATE as f64 - picture_length).abs() <= 0.1);
+        assert_quiet(&sound, 2.1 / factor, 3.9 / factor);
+        assert_quiet(&sound, 5.65 / factor, 5.85 / factor);
+        assert_pitch(&sound, picture[0], 600.0);
+        assert_pitch(&sound, picture[1], 900.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn stitch_with_no_sound_has_no_audio_track() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "silent.mov", 0.6, &[])?;
+    encode(dir, &["silent.mov", "silent.mov"], &[])?;
+    assert_eq!(audio_tracks(dir)?, "");
+    assert_eq!(flashes(dir, "out.mp4")?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn stitch_retimes_sound_even_when_the_first_clip_is_silent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "silent.mov", 3.0, &[])?;
+    // The live container omits the stream end and overall duration.
+    output(
+        dir,
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-copyts",
+            "-i",
+            "silent.mov",
+            "-c",
+            "copy",
+            "-live",
+            "1",
+            "silent.mkv",
+        ],
+    )?;
+    clip(
+        dir,
+        "late.mov",
+        0.8,
+        &[
+            "-itsoffset",
+            "1.05",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=600:d=0.5",
+        ],
+    )?;
+
+    let mut colors = vec![&["--output-color", "rec709"][..]];
+    if speedy_core::ensure_ocio_filter().is_ok() {
+        colors.push(&["--input-color", "dji-dlog", "--output-color", "hlg"]);
+    } else {
+        eprintln!("skipped HDR stitch: the OpenColorIO filter is unavailable");
+    }
+    for color in colors {
+        let mut args = vec!["--speed", "2"];
+        args.extend_from_slice(color);
+        encode(dir, &["silent.mkv", "late.mov"], &args)?;
+        assert_eq!(audio_tracks(dir)?, "48000,2");
+        let sound = samples(dir, "out.mp4")?;
+        assert_sync(&flashes(dir, "out.mp4")?, &sound, 1);
+        assert_quiet(&sound, 0.05, 0.95);
+        if color.contains(&"hlg") {
+            let info = speedy_core::get_video_info(dir.join("out.mp4"))?;
+            assert_eq!(info.color_space.as_deref(), Some("bt2020nc"));
+        }
+    }
     Ok(())
 }
