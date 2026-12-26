@@ -171,7 +171,7 @@ fn stabilizing_steadies_a_shaky_clip() -> Result<()> {
     let made = Command::new("ffmpeg")
         .current_dir(dir)
         .args(["-v", "error", "-f", "lavfi", "-i"])
-        .arg("mandelbrot=s=320x240:r=25:start_scale=0.5:end_scale=0.49")
+        .arg("color=gray:s=20x15:r=25,noise=alls=100,scale=320x240:flags=bicubic")
         .args(["-t", "1", "-vf", shake, "-pix_fmt", "yuv420p", "shaky.mp4"])
         .status()?;
     ensure!(made.success(), "could not generate the clip");
@@ -415,7 +415,8 @@ fn a_failed_or_interrupted_stabilized_run_leaves_the_output_alone() -> Result<()
 #[test]
 fn the_output_is_encoded_in_a_private_directory() -> Result<()> {
     let clips = clips()?;
-    let dir = clips.path();
+    // FFmpeg gets the path without links, such as macOS has for its temp files.
+    let dir = &clips.path().canonicalize()?;
     let out = dir.join("out");
     std::fs::create_dir(&out)?;
     for route in [
