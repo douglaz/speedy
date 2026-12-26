@@ -23,7 +23,8 @@ const REC709_HINT: &str = "HLG is the default output for D-Log input; pass --out
 #[command(version)]
 struct Args {
     /// Input video file(s) or a directory. Pass several to stitch them together
-    /// in order; a directory is expanded to its video files sorted by name.
+    /// in order with their sound. A directory is expanded to its video files
+    /// sorted by name.
     #[arg(short, long, required_unless_present = "list_presets", num_args = 1..)]
     input: Vec<PathBuf>,
 
@@ -113,7 +114,8 @@ struct Args {
     #[arg(short, long)]
     threads: Option<usize>,
 
-    /// Enable video stabilization (two-pass vidstab; per-segment when stitching)
+    /// Enable two-pass video stabilization. Each stitched clip is stabilized
+    /// separately. Stabilized output is video-only.
     #[arg(long)]
     stabilize: bool,
 
@@ -542,6 +544,10 @@ mod tests {
             fps: 30.0,
             rotation: 0,
             has_audio,
+            video_start: None,
+            video_duration: Some(1.0),
+            audio_start: None,
+            audio_duration: has_audio.then_some(1.0),
             color_space: Some("bt709".to_string()),
             color_range: Some("tv".to_string()),
         }
@@ -549,12 +555,12 @@ mod tests {
 
     /// The ffmpeg argument vector and working directory a command line
     /// produces. The probe results stand in for `ffprobe`: clip A is
-    /// 1920x1080 with audio, clip B (when stitching) 1280x720 without, both
-    /// 30 fps, and the input colour's Rec.709 LUT counts as installed.
+    /// 1920x1080 with sound for single input. Stitches use silent 1920x1080 and
+    /// 1280x720 clips. All clips run at 30 fps, and the profile LUT counts as installed.
     fn plan(argv: &[&str]) -> Result<(Vec<String>, Option<PathBuf>)> {
         let (processor, _) = parse(argv)?;
         let stitching = argv.contains(&"/clips/b.mp4");
-        let mut infos = vec![clip(1920, 1080, true)];
+        let mut infos = vec![clip(1920, 1080, !stitching)];
         if stitching {
             infos.push(clip(1280, 720, false));
         }

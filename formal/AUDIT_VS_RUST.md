@@ -10,9 +10,9 @@ Two commits are modelled:
 
 **The last four modules also state requirements for a Rust "v2" pass.** Theorems named `rust_*` are
 about models of `5630049`. Theorems named `v2_*` are about a design, not about any code. The Rust was
-changed for findings 16 to 19 after `5630049`, and Rust tests cover the changes, but the new code has
-not been modelled or read against the `v2_*` theorems. The table therefore says "Changed, not proved"
-for them. See "Requirements for v2".
+changed for findings 7 and 16 to 19 after `5630049`, and Rust tests cover the changes, but the new
+code has not been modelled or read against the `v2_*` theorems. The table therefore says "Changed,
+not proved" for them. See "Requirements for v2".
 
 `vp.rs` is `speedy-core/src/video_processor.rs`, `fw.rs` is `speedy-core/src/ffmpeg_wrapper.rs`.
 Line numbers are from the fixed commit unless a line says "base".
@@ -31,7 +31,7 @@ mechanically. The Rust tests of the fixed commit were read, not run, for this au
 | 4 | P1 | V-Log and F-Log footage is never converted, and no warning is logged | **Closed** | `all_log_profiles_handled`, `fixed_unconverted_iff_warned` |
 | 5 | P1 | Stabilisation temp directory is predictable and accepted if it already exists | **Closed** | `fixed_temp_dir_never_hits_existing_file` |
 | 6 | P2 | Rec.709 LUT names with `:`, `'` or `\` are misread | **Closed** | `fixed_lut_escape_safe` |
-| 7 | P2 | Audio drifts from video when the two streams start at different times | Open | `av_start_offset_drift` |
+| 7 | P2 | Audio drifts from video when the two streams start at different times | Changed, not proved | `av_start_offset_drift` |
 | 8 | P2 | Running twice on a directory that holds the output stitches the old output back in | **Closed** (refused) | `fixed_rerun_on_output_dir_refused` |
 | 9 | P2 | Relative input names containing `:` are rejected | **Closed** | `fixed_input_name_is_not_a_url` |
 | 10 | P2 | `FFmpegCommand::speed` never returns for speeds ≤ 0 or infinity | **Closed** | `fixed_speed_always_terminates` |
@@ -140,8 +140,8 @@ sound and the route drops it.
 
 ## Findings not closed
 
-All of this describes `5630049`. Findings 7 and 12 to 15 are still open. The Rust has changed since
-for 16 to 19.
+All of this describes `5630049`. Findings 12 to 15 are still open. The Rust has changed since
+for 7 and 16 to 19.
 
 - **7 (P2).** `setpts=PTS/r` scales the video's start time; `atempo` keeps the audio's (`fw.rs:224`,
   `:237-246`). Audio that starts `o` seconds after video stays off by `o * (1 - 1/r)` for the whole
@@ -314,7 +314,7 @@ What the design needs, or does not give:
 | The `atempo` loops terminate | Holds for every input to the public builder |
 | Output timestamps strictly increase; no gaps or overlaps at cuts | Holds for the arithmetic speedy requests from `concat` and `setpts` |
 | Output duration is `sum(duration / speed)` | Holds, up to one frame of rounding (finding 15 when stabilising) |
-| Audio and video stay in sync | Holds for one clip whose streams start together (finding 7) |
+| Audio and video stay in sync | Holds for one clip whose streams start together (finding 7); changed since, not proved |
 | Common canvas never upscales | Holds (`target_never_upscales`) |
 | A value cannot add a filter | Holds for LUT names and `--selective-color`; not for `--curves` (finding 13) |
 | Output never overwrites an input | Holds for regular files, under `Quiet` |

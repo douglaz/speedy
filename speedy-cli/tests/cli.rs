@@ -132,20 +132,26 @@ fn names_with_ffmpeg_syntax_are_taken_literally() -> Result<()> {
 }
 
 #[test]
-fn stabilizing_a_clip_with_sound_warns_that_audio_is_dropped() -> Result<()> {
+fn stabilizing_clips_with_sound_warns_that_audio_is_dropped() -> Result<()> {
     let dir = clips()?;
-    let run = speedy(dir.path(), &["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])?;
-    let log = stderr(&run);
-    assert!(log.contains("audio will be dropped"), "{log}");
-    assert!(run.status.success(), "{log}");
-    let video = speedy_core::get_video_info(dir.path().join("out.mp4"))?;
-    assert_eq!((video.width, video.has_audio), (128, false));
+    for inputs in [&["a.mp4"][..], &["a.mp4", "b.mp4"]] {
+        let mut args = vec!["-i"];
+        args.extend_from_slice(inputs);
+        args.extend_from_slice(&["-o", "out.mp4", "--stabilize"]);
+        let run = speedy(dir.path(), &args)?;
+        let log = stderr(&run);
+        assert!(log.contains("audio will be dropped"), "{log}");
+        assert!(run.status.success(), "{log}");
+        let video = speedy_core::get_video_info(dir.path().join("out.mp4"))?;
+        assert_eq!((video.width, video.has_audio), (128, false));
+    }
     Ok(())
 }
 
 /// The largest difference between neighbouring frames, away from the borders: one
-/// frame out of place is enough to make a video jump.
-fn jitter(video: &Path) -> Result<u64> {
+/// frame out of place is enough to make a video jump. The second number is the
+/// detail in the last frame, the difference between neighbouring pixels.
+fn jitter_and_detail(video: &Path) -> Result<(u64, u64)> {
     const FRAME: usize = 160 * 120;
     let run = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
@@ -153,14 +159,18 @@ fn jitter(video: &Path) -> Result<u64> {
         .args(["-vf", "crop=160:120", "-f", "rawvideo", "-pix_fmt", "gray"])
         .arg("-")
         .output()?;
-    let frames: Vec<_> = run.stdout.chunks_exact(FRAME).collect();
+    let (frames, _) = run.stdout.as_chunks::<FRAME>();
     ensure!(frames.len() > 20, "{log}", log = stderr(&run));
-    let difference = |(&a, &b): (&u8, &u8)| u64::from(a.abs_diff(b));
-    frames
-        .windows(2)
-        .map(|pair| pair[0].iter().zip(pair[1]).map(difference).sum())
-        .max()
-        .context("no frames")
+    let difference = |a: &[u8], b: &[u8]| -> u64 {
+        let pixels = a.iter().zip(b);
+        pixels.map(|(a, b)| u64::from(a.abs_diff(*b))).sum()
+    };
+    let jumps = frames.windows(2).map(|pair| difference(&pair[0], &pair[1]));
+    let last = frames.last().context("no frames")?;
+    Ok((
+        jumps.max().context("one frame")?,
+        difference(last, &last[1..]),
+    ))
 }
 
 #[test]
@@ -177,11 +187,11 @@ fn stabilizing_steadies_a_shaky_clip() -> Result<()> {
     ensure!(made.success(), "could not generate the clip");
     let run = speedy(dir, &["-i", "shaky.mp4", "-o", "out.mp4", "--stabilize"])?;
     assert!(run.status.success(), "{log}", log = stderr(&run));
-    let (before, after) = (
-        jitter(&dir.join("shaky.mp4"))?,
-        jitter(&dir.join("out.mp4"))?,
-    );
-    assert!(after < before / 4, "{before} before, {after} after");
+    let (before, picture) = jitter_and_detail(&dir.join("shaky.mp4"))?;
+    let (after, steadied) = jitter_and_detail(&dir.join("out.mp4"))?;
+    assert!(after < before / 20, "{before} before, {after} after");
+    // A blank video would be steady too.
+    assert!(steadied > picture / 2, "detail: {picture}, now {steadied}");
     Ok(())
 }
 
@@ -439,6 +449,8 @@ fn the_output_is_encoded_in_a_private_directory() -> Result<()> {
         assert!(run.status.success(), "{route:?}: {log}", log = stderr(&run));
 
         let seen = std::fs::read_to_string(dir.join("seen"))?;
+        // The next route has to write its own.
+        std::fs::remove_file(dir.join("seen"))?;
         let lines: Vec<_> = seen.lines().collect();
         let [file, listing] = lines[..] else {
             anyhow::bail!("{route:?}: expected an empty directory: {seen}");
@@ -452,6 +464,7 @@ fn the_output_is_encoded_in_a_private_directory() -> Result<()> {
         // The old output stays until the new one replaces it, and only that is
         // left.
         assert_eq!(std::fs::read(dir.join("during"))?, b"old", "{route:?}");
+        std::fs::remove_file(dir.join("during"))?;
         assert!(std::fs::metadata(out.join("out.mp4"))?.len() > 3);
         assert_eq!(names(&out)?, ["out.mp4"], "{route:?}");
     }

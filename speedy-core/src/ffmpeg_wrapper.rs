@@ -121,6 +121,20 @@ impl RateControl {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct StitchAudio {
+    /// Audio start relative to the picture. A missing track is silent.
+    pub offset: Option<f64>,
+    /// Length of the normalized picture at the stitch frame rate, in seconds.
+    pub duration: f64,
+}
+
+/// Make samples follow their timestamps, from zero on. By default a hole has to
+/// reach 100 ms before it is filled.
+const SYNC_AUDIO: &str = "aresample=async=1:min_hard_comp=0.03:first_pts=0";
+/// The format that stitched clips share.
+const STITCH_AUDIO: &str = "aresample=48000,aformat=channel_layouts=stereo";
+
 /// FFmpeg command builder with fluent interface
 #[derive(Debug, Clone)]
 pub struct FFmpegCommand {
@@ -141,6 +155,7 @@ pub struct FFmpegCommand {
     /// `(width, height, fps)` and concatenated via the concat filter so clips
     /// of differing resolution/orientation can be stitched into one output.
     concat_normalize: Option<(u32, u32, String)>,
+    concat_audio: Vec<StitchAudio>,
     /// Appended to each stitched input's `scale` filter: further `scale`
     /// options and a `format` restriction that fix how the clip is read and
     /// what reaches the concat filter. Empty leaves both to ffmpeg.
@@ -184,6 +199,7 @@ impl FFmpegCommand {
             metadata_args: Vec::new(),
             hw_accel: None,
             concat_normalize: None,
+            concat_audio: Vec::new(),
             concat_input_pin: String::new(),
             total_duration: None,
             video_only: false,
@@ -194,12 +210,15 @@ impl FFmpegCommand {
 
     /// Stitch multiple inputs into one output: each input is scaled (preserving
     /// aspect, padded if needed), auto-rotated, set to `fps`, then concatenated.
-    /// Any configured video filters (e.g. a LUT) are applied once after the join.
-    ///
-    /// Note: the stitched output is currently video-only; audio tracks are not
-    /// concatenated.
+    /// Configured video filters (e.g. a LUT) are applied once after the join.
+    /// The processor can supply audio timing to join sound along with picture.
     pub fn concat_normalize(mut self, width: u32, height: u32, fps: &str) -> Self {
         self.concat_normalize = Some((width, height, fps.to_string()));
+        self
+    }
+
+    pub(crate) fn concat_audio(mut self, clips: Vec<StitchAudio>) -> Self {
+        self.concat_audio = clips;
         self
     }
 
@@ -322,6 +341,12 @@ impl FFmpegCommand {
     pub fn audio_filter(mut self, filter: &str) -> Self {
         self.audio_filters.push(filter.to_string());
         self
+    }
+
+    /// Fill the time before the sound starts, and holes in it, with silence:
+    /// `atempo` counts samples and ignores timestamps.
+    pub(crate) fn pad_audio_start(self) -> Self {
+        self.audio_filter(SYNC_AUDIO)
     }
 
     /// Set video speed (affects both video and audio).
@@ -623,6 +648,17 @@ impl FFmpegCommand {
             // apply the shared video filter chain (e.g. the LUT) once.
             let n = self.inputs.len();
             let pin = &self.concat_input_pin;
+            let audio = if self.video_only {
+                &[]
+            } else {
+                self.concat_audio.as_slice()
+            };
+            let timing = if audio.is_empty() {
+                format!("fps={fps},setpts=PTS-STARTPTS")
+            } else {
+                // Round segment lengths on the same zero-based frame grid as audio.
+                format!("setpts=PTS-STARTPTS,fps={fps}")
+            };
             let mut graph = String::new();
             for i in 0..n {
                 // setpts=PTS-STARTPTS rebases each segment to start at 0, which
@@ -631,14 +667,39 @@ impl FFmpegCommand {
                 // or non-monotonic-timestamp failures.
                 graph.push_str(&format!(
                     "[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease{pin},\
-                     pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},\
-                     setpts=PTS-STARTPTS[v{i}];"
+                     pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{timing}[v{i}];"
                 ));
+                if let Some(clip) = audio.get(i) {
+                    let duration = clip.duration;
+                    // If no sample is left, `apad` puts out silence without
+                    // timestamps, which concat refuses. So count the samples.
+                    let source = match clip.offset {
+                        Some(offset) => format!(
+                            "[{i}:a]asetpts=PTS-STARTPTS+({offset})/TB,{SYNC_AUDIO},\
+                             {STITCH_AUDIO},apad=whole_dur={duration},asetpts=N/SR/TB"
+                        ),
+                        None => "anullsrc=r=48000:cl=stereo".to_string(),
+                    };
+                    // Concat uses the longest stream to decide the next cut.
+                    graph.push_str(&format!("{source},atrim=duration={duration}[a{i}];"));
+                }
             }
             for i in 0..n {
                 graph.push_str(&format!("[v{i}]"));
+                if !audio.is_empty() {
+                    graph.push_str(&format!("[a{i}]"));
+                }
             }
-            graph.push_str(&format!("concat=n={n}:v=1[cat]"));
+            if audio.is_empty() {
+                graph.push_str(&format!("concat=n={n}:v=1[cat]"));
+            } else if self.audio_filters.is_empty() {
+                graph.push_str(&format!("concat=n={n}:v=1:a=1[cat][a]"));
+            } else {
+                graph.push_str(&format!(
+                    "concat=n={n}:v=1:a=1[cat][acat];[acat]{filters}[a]",
+                    filters = self.audio_filters.join(",")
+                ));
+            }
             // Normalize to a codec-friendly pixel format: RGB-producing filters
             // such as lut3d would otherwise leave the stream as gbrp (planar
             // RGB), which many encoders/players cannot handle.
@@ -650,8 +711,10 @@ impl FFmpegCommand {
 
             cmd.arg("-filter_complex");
             cmd.arg(&graph);
-            // Stitched clips are treated as video-only (no synchronized audio).
             cmd.args(["-map", "[v]"]);
+            if !audio.is_empty() {
+                cmd.args(["-map", "[a]"]);
+            }
         } else {
             // Single-input mode: apply video/audio filters to input 0.
             let mut filter_complex = String::new();
@@ -939,17 +1002,27 @@ pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
     }
 
     let json = String::from_utf8_lossy(&output.stdout);
+    let probe: serde_json::Value = serde_json::from_str(&json).with_context(|| {
+        format!(
+            "Invalid probe metadata for {path}",
+            path = path.as_ref().display()
+        )
+    })?;
+    let streams = probe["streams"].as_array().context("Missing stream list")?;
+    let first_stream = |kind| {
+        streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some(kind))
+    };
+    let video = first_stream("video");
+    let audio = first_stream("audio");
 
-    // Parse JSON output (simplified for now)
-    // In production, use serde_json to properly parse
-
-    // Extract basic info using regex (simplified)
+    // Keep the legacy extraction for fields unrelated to stream timing.
     let duration_regex = Regex::new(r#""duration":\s*"(\d+\.\d+)""#).unwrap();
     let width_regex = Regex::new(r#""width":\s*(\d+)"#).unwrap();
     let height_regex = Regex::new(r#""height":\s*(\d+)"#).unwrap();
     let fps_regex = Regex::new(r#""r_frame_rate":\s*"(\d+)/(\d+)""#).unwrap();
     let rotation_regex = Regex::new(r#""rotation":\s*(-?\d+)"#).unwrap();
-    let audio_regex = Regex::new(r#""codec_type":\s*"audio""#).unwrap();
     let color_space_regex = Regex::new(r#""color_space":\s*"([^"]+)""#).unwrap();
     let color_range_regex = Regex::new(r#""color_range":\s*"([^"]+)""#).unwrap();
 
@@ -982,10 +1055,10 @@ pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
         .and_then(|c| c[1].parse().ok())
         .unwrap_or(0);
 
-    let has_audio = audio_regex.is_match(&json);
-
     let color_space = color_space_regex.captures(&json).map(|c| c[1].to_string());
     let color_range = color_range_regex.captures(&json).map(|c| c[1].to_string());
+    let video_start = video.and_then(|s| seconds(&s["start_time"]));
+    let audio_start = audio.and_then(|s| seconds(&s["start_time"]));
 
     Ok(VideoInfo {
         duration,
@@ -993,10 +1066,104 @@ pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
         height,
         fps,
         rotation,
-        has_audio,
+        has_audio: audio.is_some(),
+        video_start,
+        video_duration: video.and_then(stream_duration),
+        audio_start,
+        audio_duration: audio.and_then(stream_duration),
         color_space,
         color_range,
     })
+}
+
+fn seconds(value: &serde_json::Value) -> Option<f64> {
+    value
+        .as_str()?
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite())
+}
+
+/// The length the container gives the stream. A Matroska `DURATION` tag does not
+/// count: some programs write the length there, others the time of the end.
+fn stream_duration(stream: &serde_json::Value) -> Option<f64> {
+    seconds(&stream["duration"]).filter(|&d| d > 0.0)
+}
+
+/// The timestamp of the first picture that can be decoded. The start time of the
+/// stream does not tell: a recording can begin between two keyframes.
+pub(crate) fn first_picture(path: &Path) -> Result<f64> {
+    let options = "-map 0:v:0 -frames:v 1 -enc_time_base:v 1:90000";
+    first_timestamp(path, &options.split(' ').collect::<Vec<_>>())
+}
+
+/// The timestamp of the first sound. Fails if the first part of the track cannot
+/// be decoded and converted for a stitch.
+pub(crate) fn first_sound(path: &Path) -> Result<f64> {
+    let options = ["-map", "0:a:0", "-frames:a", "100", "-af", STITCH_AUDIO];
+    first_timestamp(path, &options)
+}
+
+fn first_timestamp(path: &Path, options: &[&str]) -> Result<f64> {
+    let output = capture(
+        tool("ffmpeg")
+            .args(["-v", "error", "-copyts", "-i"])
+            .arg(absolutize(path))
+            .args(options)
+            .args(["-f", "framecrc", "-"]),
+    )?;
+    ensure!(output.status.success(), "it cannot be decoded");
+    // "#tb 0: 1/90000", more such lines, then "0, DTS, PTS, ..." for each frame.
+    let list = String::from_utf8_lossy(&output.stdout);
+    let time_base = list.lines().find_map(|l| l.strip_prefix("#tb 0: 1/"));
+    let frame = list.lines().find(|l| !l.starts_with('#'));
+    let time_base: f64 = time_base.context("no time base")?.trim().parse()?;
+    let pts = frame.and_then(|l| l.split(',').nth(2));
+    let pts: f64 = pts.context("it is empty")?.trim().parse()?;
+    Ok(pts / time_base)
+}
+
+/// Find the start and the length of the picture when the container provides no
+/// stream duration. Read packet timestamps without decoding video.
+pub(crate) fn video_span_from_packets(path: &Path, frame_duration: f64) -> Result<(f64, f64)> {
+    let output = capture(
+        tool("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time,duration_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(absolutize(path)),
+    )?;
+    ensure!(
+        output.status.success(),
+        "Could not probe video packets for {path}: {stderr}",
+        path = path.display(),
+        stderr = String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let (first, end) = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(str::parse::<f64>);
+            let pts = fields.next()?.ok()?;
+            Some((pts, fields.next()?.unwrap_or(frame_duration)))
+        })
+        .fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(first, end), (pts, duration)| (first.min(pts), end.max(pts + duration)),
+        );
+    let duration = end - first;
+    ensure!(
+        duration.is_finite() && duration > 0.0,
+        "Could not determine the picture duration for {path}",
+        path = path.display()
+    );
+    Ok((first, duration))
 }
 
 #[derive(Debug, Clone)]
@@ -1007,11 +1174,23 @@ pub struct VideoInfo {
     pub fps: f64,
     pub rotation: i32,
     pub has_audio: bool,
+    /// First video stream start timestamp and duration, in seconds.
+    pub video_start: Option<f64>,
+    pub video_duration: Option<f64>,
+    /// First audio stream start timestamp and duration, in seconds.
+    pub audio_start: Option<f64>,
+    pub audio_duration: Option<f64>,
     /// YUV matrix tag of the video stream (ffprobe `color_space`, e.g.
     /// `bt709`), if the source carries one.
     pub color_space: Option<String>,
     /// Colour range tag of the video stream (`tv` or `pc`), if present.
     pub color_range: Option<String>,
+}
+
+impl VideoInfo {
+    pub(crate) fn audio_offset(&self) -> f64 {
+        self.audio_start.unwrap_or(0.0) - self.video_start.unwrap_or(0.0)
+    }
 }
 
 #[cfg(test)]

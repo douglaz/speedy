@@ -178,6 +178,7 @@ pub fn transform(
     // `copy` gives the filter frames of its own. The decoder still uses some of
     // those it hands out, and when the filter gets both kinds, vid.stab writes
     // over the wrong ones: single frames jump, differently in every run.
+    // vid.stab up to 1.1.2 needs this; it is fixed upstream after that.
     let vf = format!(
         "copy,vidstabtransform=input={name}:smoothing={smoothing}:optzoom=1:interpol=bicubic,\
          unsharp=5:5:0.6:3:3:0.3",

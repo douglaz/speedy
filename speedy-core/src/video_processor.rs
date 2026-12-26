@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
-use crate::ffmpeg_wrapper::{absolutize, capture, ensure_not_interrupted, tool};
+use crate::ffmpeg_wrapper::{
+    StitchAudio, absolutize, capture, ensure_not_interrupted, first_picture, first_sound, tool,
+    video_span_from_packets,
+};
 use crate::stabilize::{self, VidstabParams};
 use crate::{
     ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, RateControl, VideoInfo,
@@ -631,8 +634,37 @@ impl VideoProcessor {
         Ok(())
     }
 
-    /// The unstabilized route: one ffmpeg command, written to `output`.
+    /// The unstabilized route: one ffmpeg command, written to `output`. Sound
+    /// must not stop a stitch: if it fails with sound, it is made without.
     fn encode(
+        &self,
+        mut infos: Vec<VideoInfo>,
+        profile_lut: Option<&Path>,
+        output: &Path,
+    ) -> Result<()> {
+        let has_sound = |infos: &[VideoInfo]| infos.iter().any(|info| info.has_audio);
+        if infos.len() > 1 && has_sound(&infos) {
+            let result = self.prepare_stitch_audio(&mut infos).and_then(|()| {
+                let sound = has_sound(&infos);
+                if sound {
+                    self.encode_once(infos.clone(), profile_lut, output)?;
+                }
+                Ok(sound)
+            });
+            match result {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    ensure_not_interrupted()?;
+                    log::warn!("Stitching with sound failed; stitching without it: {e:#}");
+                    infos.iter_mut().for_each(|info| info.has_audio = false);
+                }
+            }
+        }
+        self.encode_once(infos, profile_lut, output)
+    }
+
+    fn encode_once(
         &self,
         infos: Vec<VideoInfo>,
         profile_lut: Option<&Path>,
@@ -676,6 +708,46 @@ impl VideoProcessor {
                 pb_clone.set_message(message);
             }
         })
+    }
+
+    /// Complete what the probe says about the sound and the picture of stitched
+    /// clips. A clip whose sound cannot be used becomes silent, with a warning.
+    fn prepare_stitch_audio(&self, infos: &mut [VideoInfo]) -> Result<()> {
+        for (path, info) in self.inputs.iter().zip(infos) {
+            let duration = match info.video_duration {
+                Some(duration) => duration,
+                None => {
+                    let fps = probe_video_fps(path, info.fps);
+                    let frame_duration = fps_string_value(&fps).map_or(0.0, f64::recip);
+                    let (start, duration) = video_span_from_packets(path, frame_duration)?;
+                    // The reported start can be later than the earliest packet.
+                    info.video_start = Some(start);
+                    duration
+                }
+            };
+            let picture = first_picture(path).with_context(|| {
+                format!("Cannot use the picture of {path}", path = path.display())
+            })?;
+            // The picture is shorter by what cannot be decoded, with sound or without.
+            let lost = picture - info.video_start.unwrap_or(picture);
+            info.video_duration = Some(duration - lost.max(0.0));
+            info.video_start = Some(picture);
+            if !info.has_audio {
+                continue;
+            }
+            match first_sound(path) {
+                Ok(sound) => info.audio_start = Some(sound),
+                Err(e) => {
+                    ensure_not_interrupted()?;
+                    log::warn!(
+                        "Cannot use the sound of {path}, which will be silent: {e:#}",
+                        path = path.display()
+                    );
+                    info.has_audio = false;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Check that the output path is free, or a regular file that is safe to
@@ -789,6 +861,7 @@ impl VideoProcessor {
             infos = probed.infos.len()
         );
         let info = &probed.infos[0];
+        let has_audio = probed.infos.iter().any(|clip| clip.has_audio);
 
         let stitch_plan = if self.inputs.len() > 1 {
             let infos = &probed.infos;
@@ -799,13 +872,6 @@ impl VideoProcessor {
                 self.inputs.len(),
                 self.output_path
             );
-            // Stitching currently produces a video-only output; warn loudly so
-            // dropped audio is never a silent surprise.
-            if infos.iter().any(|i| i.has_audio) {
-                log::warn!(
-                    "Some input clips have audio, but stitched output is video-only; audio will be dropped"
-                );
-            }
             Some((width, height, total))
         } else {
             None
@@ -830,6 +896,27 @@ impl VideoProcessor {
             cmd = cmd
                 .concat_normalize(width, height, &probed.stitch_fps)
                 .total_duration(total);
+            if has_audio {
+                let fps =
+                    fps_string_value(&probed.stitch_fps).context("Invalid stitch frame rate")?;
+                let clips = self
+                    .inputs
+                    .iter()
+                    .zip(&probed.infos)
+                    .map(|(path, clip)| {
+                        let duration = clip.video_duration.with_context(|| {
+                            format!("Missing picture duration for {path}", path = path.display())
+                        })?;
+                        Ok(StitchAudio {
+                            offset: clip.has_audio.then(|| clip.audio_offset()),
+                            duration: (duration * fps).round().max(1.0) / fps,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                cmd = cmd.concat_audio(clips);
+            }
+        } else if info.has_audio && self.speed_multiplier != 1.0 && info.audio_offset() != 0.0 {
+            cmd = cmd.pad_audio_start();
         }
 
         // Set threads if specified
@@ -859,7 +946,7 @@ impl VideoProcessor {
             self.apply_hdr_grade(cmd, &probed.infos, target_fps)
         } else {
             // Apply the grade: speed, LUT, dehaze, colour, rotation, scaling, etc.
-            Ok(self.apply_grade(cmd, info, target_fps, probed.profile_lut.as_deref()))
+            Ok(self.apply_grade(cmd, has_audio, target_fps, probed.profile_lut.as_deref()))
         }
     }
 
@@ -890,7 +977,11 @@ impl VideoProcessor {
         }
 
         if self.speed_multiplier != 1.0 {
-            cmd = cmd.speed(self.speed_multiplier, info.has_audio, target_fps);
+            cmd = cmd.speed(
+                self.speed_multiplier,
+                infos.iter().any(|clip| clip.has_audio),
+                target_fps,
+            );
         }
         if !self.auto_rotate {
             cmd = cmd.disable_autorotate();
@@ -962,7 +1053,7 @@ impl VideoProcessor {
     fn apply_grade(
         &self,
         mut cmd: FFmpegCommand,
-        info: &crate::VideoInfo,
+        has_audio: bool,
         target_fps: Option<&str>,
         profile_lut: Option<&Path>,
     ) -> FFmpegCommand {
@@ -974,7 +1065,7 @@ impl VideoProcessor {
                     speed = self.speed_multiplier
                 );
             }
-            cmd = cmd.speed(self.speed_multiplier, info.has_audio, target_fps);
+            cmd = cmd.speed(self.speed_multiplier, has_audio, target_fps);
         }
 
         // LUT (explicit, else from the colour profile). Run ffmpeg from the
@@ -1111,7 +1202,7 @@ impl VideoProcessor {
             )
         });
         let mut segments = Vec::with_capacity(infos.len());
-        for (i, (clip, info)) in self.inputs.iter().zip(infos).enumerate() {
+        for (i, clip) in self.inputs.iter().enumerate() {
             log::info!(
                 "Clip {n}/{total}: grade + stabilize (two-pass vidstab, smoothing={smoothing})",
                 n = i + 1,
@@ -1132,7 +1223,7 @@ impl VideoProcessor {
             if let Some(threads) = self.threads {
                 cmd = cmd.threads(threads);
             }
-            self.apply_grade(cmd, info, target_fps.as_deref(), profile_lut)
+            self.apply_grade(cmd, false, target_fps.as_deref(), profile_lut)
                 .execute(|_, _| {})?;
             let trf = tmp.path().join(format!("t_{i}.trf"));
             stabilize::detect(&graded, &trf, &params, RETRY_ATTEMPTS)?;
@@ -1504,6 +1595,10 @@ mod tests {
             fps: 30.0,
             rotation,
             has_audio: false,
+            video_start: None,
+            video_duration: None,
+            audio_start: None,
+            audio_duration: None,
             color_space: None,
             color_range: None,
         }
@@ -1600,7 +1695,7 @@ mod tests {
         let built = p
             .apply_grade(
                 crate::FFmpegCommand::new("in.mp4", "out.mp4"),
-                &info(3840, 2160, 0),
+                false,
                 None,
                 None,
             )
