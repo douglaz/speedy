@@ -1263,7 +1263,13 @@ impl VideoProcessor {
         if let Some(extension) = picture.extension() {
             with_sound.set_extension(extension);
         }
-        add_sound(picture, &clips, self.speed_multiplier, &with_sound)?;
+        // FFmpeg moves the start of the picture to zero, but WMV does not tell it
+        // where that is.
+        let delay = match get_video_info(picture)?.video_start {
+            Some(_) => 0.0,
+            None => start_of_picture(picture)?,
+        };
+        add_sound(picture, &clips, self.speed_multiplier, delay, &with_sound)?;
         // Some formats end the picture with the sound.
         let frames = stabilize::frame_count(&with_sound);
         ensure!(

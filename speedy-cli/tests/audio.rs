@@ -397,6 +397,8 @@ fn sound_leaves_the_stabilized_picture_as_it_is() -> Result<()> {
         ("mxf", "prores"),
         // Before 9.1 ffprobe prints its frame count twice.
         ("ts", "h264"),
+        // Its picture starts late, which it does not say.
+        ("wmv", "h264"),
     ] {
         let mut packets = Vec::new();
         for (input, tracks) in [("sound.mov", "48000,1"), ("silent.mov", "")] {

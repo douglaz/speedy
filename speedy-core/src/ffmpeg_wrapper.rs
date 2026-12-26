@@ -181,12 +181,14 @@ fn atempo_filters(multiplier: f64) -> Vec<String> {
 }
 
 /// Write the finished `picture` to `output` unchanged, together with the sound
-/// of the clips it was made from, `speed` times as fast. The sound of a single
-/// clip keeps its format, and may go on after the picture.
+/// of the clips it was made from, `speed` times as fast and `delay` seconds
+/// late. The sound of a single clip keeps its format, and may go on after the
+/// picture.
 pub(crate) fn add_sound(
     picture: &Path,
     clips: &[(&Path, StitchAudio)],
     speed: f64,
+    delay: f64,
     output: &Path,
 ) -> Result<()> {
     let mut graph = String::new();
@@ -206,7 +208,7 @@ pub(crate) fn add_sound(
             sound.push_str(&format!(",{filter}"));
         }
     }
-    graph.push_str(&format!("{sound}[a]"));
+    graph.push_str(&format!("{sound},asetpts=PTS+{delay}/TB[a]"));
 
     let mut command = tool("ffmpeg");
     command.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]);
