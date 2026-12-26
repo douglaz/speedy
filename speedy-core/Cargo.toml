@@ -13,14 +13,9 @@ default = []
 [dependencies]
 # Error handling
 anyhow = { workspace = true }
-thiserror = { workspace = true }
 
 # Logging
 log = { workspace = true }
-
-# Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Files
 tempfile = { workspace = true }

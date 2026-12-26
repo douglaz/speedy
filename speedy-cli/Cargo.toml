@@ -25,8 +25,5 @@ anyhow = { workspace = true }
 env_logger = { workspace = true }
 log = { workspace = true }
 
-# Async runtime (for potential future async operations)
-tokio = { workspace = true }
-
 [dev-dependencies]
 tempfile = { workspace = true }

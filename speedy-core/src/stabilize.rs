@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::FFmpegCommand;
-use crate::ffmpeg_wrapper::is_mp4_family;
+use crate::ffmpeg_wrapper::{absolutize, is_mp4_family};
 
 /// Tunables for the two `vidstab` passes.
 #[derive(Debug, Clone, Copy)]
@@ -114,7 +114,7 @@ pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -
     );
     // Absolutize input now: ffmpeg runs from the .trf directory below, so a
     // relative input would otherwise resolve against that, not the caller's cwd.
-    let input_abs = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+    let input_abs = absolutize(input);
     for attempt in 1..=attempts {
         if let Err(e) = std::fs::remove_file(trf)
             && trf.exists()
@@ -160,7 +160,7 @@ pub fn transform(
 ) -> Result<()> {
     // Absolutize input/output now: ffmpeg runs from the .trf directory below,
     // so relative paths would otherwise resolve against that, not the cwd.
-    let input_abs = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+    let input_abs = absolutize(input);
     let want = frame_count(&input_abs);
     // optzoom=1 crops just enough to hide the stabilization borders; the unsharp
     // counters the softening introduced by the warp interpolation. The trailing
@@ -173,7 +173,7 @@ pub fn transform(
         name = file_name_str(trf),
         smoothing = params.smoothing,
     );
-    let output_abs = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
+    let output_abs = absolutize(output);
     for attempt in 1..=attempts {
         let mut cmd = FFmpegCommand::new(&input_abs, &output_abs)
             .video_filter(&vf)
@@ -224,23 +224,15 @@ pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
     if segments.iter().any(|s| s.parent() != parent0) {
         bail!("all concat segments must be in the same directory");
     }
-    // A bare filename has parent Some(""); current_dir("") fails with ENOENT, so
-    // fall back to "." (the current directory) like work_dir() does.
-    let dir = parent0
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let dir = work_dir(&segments[0]).unwrap_or(Path::new("."));
     let list = dir.join("concat-list.txt");
     let mut body = String::new();
     for seg in segments {
-        let name = seg
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| seg.to_string_lossy().into_owned());
-        body.push_str(&format!("file '{name}'\n"));
+        body.push_str(&format!("file '{name}'\n", name = file_name_str(seg)));
     }
     std::fs::write(&list, &body)?;
 
-    let output_abs = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
+    let output_abs = absolutize(output);
     let mut cmd = Command::new("ffmpeg");
     cmd.current_dir(dir).args([
         "-y",

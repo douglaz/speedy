@@ -514,10 +514,13 @@ impl VideoProcessor {
             color::ensure_ocio_filter()?;
         }
 
-        // Get video info from the first clip (all stitched clips are assumed to
-        // share the same format, as they come from the same camera/source).
         log::info!("Analyzing input video...");
-        let info = get_video_info(&self.inputs[0])?;
+        let infos = self
+            .inputs
+            .iter()
+            .map(get_video_info)
+            .collect::<Result<Vec<_>>>()?;
+        let info = &infos[0];
         log::info!(
             "Video info: {}x{}, {:.2} fps, {:.2}s duration, rotation: {}°, audio: {}",
             info.width,
@@ -537,19 +540,9 @@ impl VideoProcessor {
         // Stabilization needs a different pipeline (per-clip, two-pass vidstab),
         // so route it out before building the single stitch/grade command.
         if self.stabilize {
-            return self.process_stabilized(&info);
+            return self.process_stabilized(&infos);
         }
 
-        // When multiple clips are given, probe every clip so we can pick a
-        // common output resolution and sum the durations (for the progress bar).
-        let infos = if self.inputs.len() > 1 {
-            self.inputs
-                .iter()
-                .map(get_video_info)
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            vec![info.clone()]
-        };
         // Probe the first video stream's frame rate specifically, so a file
         // whose first stream is audio/data does not feed a bogus fps into
         // the concat graph.
@@ -558,7 +551,7 @@ impl VideoProcessor {
         } else {
             String::new()
         };
-        let target_fps = self.resolve_target_fps(&info)?;
+        let target_fps = self.resolve_target_fps(info)?;
         let cmd = self.plan(&ProbedInputs {
             infos,
             stitch_fps,
@@ -636,13 +629,7 @@ impl VideoProcessor {
         let stitch_plan = if self.inputs.len() > 1 {
             let infos = &probed.infos;
             let total: f64 = infos.iter().map(|i| i.duration).sum();
-            // Target the smallest display size across clips so nothing is
-            // upscaled; clips of other sizes are scaled to fit and padded.
-            let (width, height) = infos
-                .iter()
-                .map(|i| target_dimensions(i, self.auto_rotate))
-                .reduce(|(aw, ah), (bw, bh)| (aw.min(bw), ah.min(bh)))
-                .unwrap_or((info.width, info.height));
+            let (width, height) = common_dimensions(infos, self.auto_rotate);
             log::info!(
                 "Stitching {} clips ({total:.2}s total) at {width}x{height} into {:?}",
                 self.inputs.len(),
@@ -929,22 +916,32 @@ impl VideoProcessor {
     /// crosses a cut (no artificial pan at boundaries). Motion is detected on a
     /// brightness-normalized copy so exposure (EV) changes don't induce shake.
     /// Stabilized output is video-only.
-    fn process_stabilized(&self, info: &crate::VideoInfo) -> Result<()> {
+    fn process_stabilized(&self, infos: &[VideoInfo]) -> Result<()> {
         if self.hw_accel {
             log::warn!(
                 "--hw-accel is not applied on the stabilization path; grade/detect/transform use the software codec"
             );
         }
-        let params = VidstabParams {
-            smoothing: self
-                .stabilize_smoothing
-                .unwrap_or(VidstabParams::default().smoothing),
-            ..VidstabParams::default()
+        if infos.iter().any(|i| i.has_audio) {
+            log::warn!(
+                "The input has audio, but stabilized output is video-only; audio will be dropped"
+            );
+        }
+        let mut params = VidstabParams::default();
+        if let Some(smoothing) = self.stabilize_smoothing {
+            params.smoothing = smoothing;
+        }
+        let target_fps = self.resolve_target_fps(&infos[0])?;
+        // Final-encode settings, mirrored so --bitrate/--threads are honored.
+        let enc = stabilize::EncodeOpts {
+            codec: self.effective_codec(),
+            quality: self.effective_quality(),
+            bitrate: self.bitrate,
+            threads: self.threads,
         };
-        let target_fps = self.resolve_target_fps(info)?;
         // High-quality intermediates so the extra encode generation before the
         // warp does not visibly degrade the grade.
-        let inter_q = self.effective_quality().min(16);
+        let inter_q = enc.quality.min(16);
 
         // Freshly created with a random name, so no other user can plant links
         // in it, and private, as it holds the footage. Removed on drop.
@@ -953,121 +950,55 @@ impl VideoProcessor {
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let tmp = builder.tempdir().context("Failed to create temp dir")?;
-        self.run_stabilize(info, tmp.path(), &params, target_fps.as_deref(), inter_q)?;
+
+        // Stitched segments get a common size and frame rate, so the
+        // stream-copy concat sees matching frames and time bases.
+        let stitch = (infos.len() > 1).then(|| {
+            (
+                common_dimensions(infos, self.auto_rotate),
+                probe_video_fps(&self.inputs[0], infos[0].fps),
+            )
+        });
+        let mut segments = Vec::with_capacity(infos.len());
+        for (i, (clip, info)) in self.inputs.iter().zip(infos).enumerate() {
+            log::info!(
+                "Clip {n}/{total}: grade + stabilize (two-pass vidstab, smoothing={smoothing})",
+                n = i + 1,
+                total = infos.len(),
+                smoothing = params.smoothing
+            );
+            // Matroska intermediates accept every codec speedy supports (incl.
+            // ProRes/VP9/AV1), unlike an `.mp4` intermediate.
+            let graded = tmp.path().join(format!("graded_{i}.mkv"));
+            let mut cmd = FFmpegCommand::new(absolutize(clip), &graded)
+                .video_codec(enc.codec)
+                .quality(inter_q)
+                .video_only()
+                .overwrite();
+            if let Some(((width, height), fps)) = &stitch {
+                cmd = cmd.scale_pad(*width, *height, fps);
+            }
+            if let Some(threads) = self.threads {
+                cmd = cmd.threads(threads);
+            }
+            self.apply_grade(cmd, info, target_fps.as_deref())
+                .execute(|_, _| {})?;
+            let trf = tmp.path().join(format!("t_{i}.trf"));
+            stabilize::detect(&graded, &trf, &params, RETRY_ATTEMPTS)?;
+            let stabilized = match stitch {
+                Some(_) => tmp.path().join(format!("stab_{i}.mkv")),
+                None => self.output_path.clone(),
+            };
+            stabilize::transform(&graded, &stabilized, &trf, &enc, &params, RETRY_ATTEMPTS)?;
+            segments.push(stabilized);
+        }
+        if stitch.is_some() {
+            stabilize::concat(&segments, &self.output_path)?;
+        }
 
         log::info!("Video processing completed successfully!");
         log::info!("Output saved to: {:?}", self.output_path);
         Ok(())
-    }
-
-    /// Inner stabilization driver (grade -> detect -> transform [-> concat]),
-    /// writing intermediates under `tmp`.
-    fn run_stabilize(
-        &self,
-        info: &crate::VideoInfo,
-        tmp: &Path,
-        params: &VidstabParams,
-        target_fps: Option<&str>,
-        inter_q: u8,
-    ) -> Result<()> {
-        // Final-encode settings, mirrored so --bitrate/--threads are honored.
-        let enc = stabilize::EncodeOpts {
-            codec: self.effective_codec(),
-            quality: self.effective_quality(),
-            bitrate: self.bitrate,
-            threads: self.threads,
-        };
-        // Matroska intermediates accept every codec speedy supports (incl.
-        // ProRes/VP9/AV1), unlike an `.mp4` intermediate.
-        if self.inputs.len() == 1 {
-            log::info!(
-                "Stabilizing (two-pass vidstab, smoothing={})",
-                params.smoothing
-            );
-            if info.has_audio {
-                log::warn!(
-                    "The input has audio, but stabilized output is video-only; audio will be dropped"
-                );
-            }
-            let graded = tmp.join("graded_0.mkv");
-            let mut clip_info = info.clone();
-            clip_info.has_audio = false;
-            let mut cmd = FFmpegCommand::new(absolutize(&self.inputs[0]), &graded)
-                .video_codec(self.effective_codec())
-                .quality(inter_q)
-                .video_only()
-                .overwrite();
-            if let Some(threads) = self.threads {
-                cmd = cmd.threads(threads);
-            }
-            self.apply_grade(cmd, &clip_info, target_fps)
-                .execute(|_, _| {})?;
-            let trf = tmp.join("t_0.trf");
-            stabilize::detect(&graded, &trf, params, RETRY_ATTEMPTS)?;
-            stabilize::transform(
-                &graded,
-                &self.output_path,
-                &trf,
-                &enc,
-                params,
-                RETRY_ATTEMPTS,
-            )?;
-            return Ok(());
-        }
-
-        // Stitch + stabilize: grade and stabilize each clip independently.
-        let infos = self
-            .inputs
-            .iter()
-            .map(get_video_info)
-            .collect::<Result<Vec<_>>>()?;
-        let (width, height) = infos
-            .iter()
-            .map(|i| target_dimensions(i, self.auto_rotate))
-            .reduce(|(aw, ah), (bw, bh)| (aw.min(bw), ah.min(bh)))
-            .unwrap_or((info.width, info.height));
-        log::info!(
-            "Stabilizing {count} clips per-segment at {width}x{height} (two-pass vidstab, smoothing={smoothing})",
-            count = self.inputs.len(),
-            smoothing = params.smoothing
-        );
-        if infos.iter().any(|i| i.has_audio) {
-            log::warn!(
-                "Some clips have audio, but stabilized stitched output is video-only; audio will be dropped"
-            );
-        }
-        // Normalize every segment to a common frame rate so the stream-copy
-        // concat sees matching time bases (mirrors the non-stabilized path).
-        let common_fps = probe_video_fps(&self.inputs[0], info.fps);
-
-        let mut segments = Vec::with_capacity(self.inputs.len());
-        for (i, clip) in self.inputs.iter().enumerate() {
-            log::info!(
-                "Segment {n}/{total}: grade + stabilize",
-                n = i + 1,
-                total = self.inputs.len()
-            );
-            let mut clip_info = infos[i].clone();
-            clip_info.has_audio = false;
-            let graded = tmp.join(format!("graded_{i}.mkv"));
-            let mut cmd = FFmpegCommand::new(absolutize(clip), &graded)
-                .video_codec(self.effective_codec())
-                .quality(inter_q)
-                .video_only()
-                .overwrite()
-                .scale_pad(width, height, &common_fps);
-            if let Some(threads) = self.threads {
-                cmd = cmd.threads(threads);
-            }
-            self.apply_grade(cmd, &clip_info, target_fps)
-                .execute(|_, _| {})?;
-            let trf = tmp.join(format!("t_{i}.trf"));
-            stabilize::detect(&graded, &trf, params, RETRY_ATTEMPTS)?;
-            let stab = tmp.join(format!("stab_{i}.mkv"));
-            stabilize::transform(&graded, &stab, &trf, &enc, params, RETRY_ATTEMPTS)?;
-            segments.push(stab);
-        }
-        stabilize::concat(&segments, &self.output_path)
     }
 }
 
@@ -1253,6 +1184,17 @@ fn target_dimensions(info: &crate::VideoInfo, auto_rotate: bool) -> (u32, u32) {
     } else {
         (info.width, info.height)
     }
+}
+
+/// The frame stitched clips are fitted to: the smallest width and height across
+/// them, so nothing is upscaled.
+fn common_dimensions(infos: &[VideoInfo], auto_rotate: bool) -> (u32, u32) {
+    infos
+        .iter()
+        .map(|i| target_dimensions(i, auto_rotate))
+        .fold((u32::MAX, u32::MAX), |(aw, ah), (w, h)| {
+            (aw.min(w), ah.min(h))
+        })
 }
 
 #[cfg(test)]

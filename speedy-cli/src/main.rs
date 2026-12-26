@@ -1182,7 +1182,7 @@ mod tests {
             let (args, _) = plan(&with(&SINGLE, &extra))?;
             assert_hdr_encode(&args, "14");
             assert_eq!(
-                args.contains(&"-noautorotate".to_string()),
+                args.iter().any(|a| a == "-noautorotate"),
                 !rotate.is_empty()
             );
             let graph = value_after(&args, "-filter_complex").context("no graph")?;

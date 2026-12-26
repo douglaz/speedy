@@ -233,27 +233,17 @@ impl FFmpegCommand {
 
             // Audio speed adjustment (with pitch correction) - only if audio exists
             if has_audio {
-                if (0.5..=2.0).contains(&multiplier) {
-                    self.audio_filters.push(format!("atempo={multiplier}"));
-                } else {
-                    // For speeds outside 0.5-2.0 range, chain multiple atempo filters
-                    let mut current = multiplier;
-                    while current > 2.0 {
-                        self.audio_filters.push("atempo=2.0".to_string());
-                        current /= 2.0;
-                    }
-                    if current > 1.0 {
-                        self.audio_filters.push(format!("atempo={current}"));
-                    }
-
-                    while current < 0.5 {
-                        self.audio_filters.push("atempo=0.5".to_string());
-                        current *= 2.0;
-                    }
-                    if current < 1.0 {
-                        self.audio_filters.push(format!("atempo={current}"));
-                    }
+                // One atempo covers 0.5-2.0; chain them for anything beyond.
+                let mut rest = multiplier;
+                while rest > 2.0 {
+                    self.audio_filters.push("atempo=2.0".to_string());
+                    rest /= 2.0;
                 }
+                while rest < 0.5 {
+                    self.audio_filters.push("atempo=0.5".to_string());
+                    rest *= 2.0;
+                }
+                self.audio_filters.push(format!("atempo={rest}"));
             }
         }
         self
