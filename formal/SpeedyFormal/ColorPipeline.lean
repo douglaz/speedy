@@ -35,7 +35,8 @@ def hasLutPath : Input → Bool
   | .dlog | .dlogM | .slog | .clog => true
   | .standard | .vlog | .flog => false
 
-/-- `EMBEDDED_LUTS`: which of those are compiled into the binary. -/
+/-- `EMBEDDED_LUTS`: which of those are compiled into the binary. This file assumes that they can be
+written to the cache; `FixedWarnings` also covers a cache that cannot be written. -/
 def embedded : Input → Bool
   | .dlog | .dlogM => true
   | _ => false

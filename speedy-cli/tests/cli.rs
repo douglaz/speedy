@@ -193,7 +193,7 @@ fn stabilization_ignores_a_planted_temp_dir() -> Result<()> {
     let tmp = dir.path().join("tmp");
     std::fs::create_dir(&tmp)?;
     std::fs::write(dir.path().join("victim"), "precious")?;
-    Command::new("sh")
+    let run = Command::new("sh")
         .current_dir(dir.path())
         .env("TMPDIR", &tmp)
         .args([
@@ -203,6 +203,7 @@ fn stabilization_ignores_a_planted_temp_dir() -> Result<()> {
         ])
         .args(["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])
         .output()?;
+    assert!(run.status.success(), "{log}", log = stderr(&run));
     assert_eq!(std::fs::read(dir.path().join("victim"))?, b"precious");
     // Only the planted directory is left: speedy removed its own.
     assert_eq!(std::fs::read_dir(&tmp)?.count(), 1);
