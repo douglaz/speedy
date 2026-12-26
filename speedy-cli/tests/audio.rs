@@ -396,6 +396,7 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
         "-c copy -bsf:a noise=drop=1 empty.mkv",
         "-c:v copy -c:a flac unknown.mkv",
         "-c:v copy -an raw.h264",
+        "-itsoffset 2 -i good.mov -map 1:v -map 0:a -c copy over.mkv",
     ] {
         ffmpeg(dir, &format!("-v error -i good.mov {args}"))?;
     }
@@ -407,6 +408,8 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
     for (first, out, tracks) in [
         ("empty.mkv", "out.mp4", "48000,2"),
         ("unknown.mkv", "out.mp4", "48000,2"),
+        // Its sound is over before the picture starts.
+        ("over.mkv", "out.mp4", "48000,2"),
         ("raw.h264", "out.mp4", ""),
         ("good.mov", "out.h264", ""),
     ] {
@@ -416,7 +419,8 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
             .output()?;
         let log = String::from_utf8_lossy(&run.stderr);
         ensure!(run.status.success(), "{first} to {out}: {log}");
-        assert!(log.contains("WARN"), "{first} to {out}: {log}");
+        let warns = first != "over.mkv";
+        assert_eq!(log.contains("WARN"), warns, "{first} to {out}: {log}");
         assert_eq!(audio_tracks(dir, out)?, tracks, "{first} to {out}");
         if !tracks.is_empty() {
             let flash = flashes(dir, out)?.split_off(1);

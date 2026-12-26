@@ -671,10 +671,12 @@ impl FFmpegCommand {
                 ));
                 if let Some(clip) = audio.get(i) {
                     let duration = clip.duration;
+                    // If no sample is left, `apad` puts out silence without
+                    // timestamps, which concat refuses. So count the samples.
                     let source = match clip.offset {
                         Some(offset) => format!(
                             "[{i}:a]asetpts=PTS-STARTPTS+({offset})/TB,{SYNC_AUDIO},\
-                             {STITCH_AUDIO},apad=whole_dur={duration}"
+                             {STITCH_AUDIO},apad=whole_dur={duration},asetpts=N/SR/TB"
                         ),
                         None => "anullsrc=r=48000:cl=stereo".to_string(),
                     };
