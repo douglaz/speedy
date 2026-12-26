@@ -23,7 +23,8 @@ const HDR_DEFAULT_QUALITY: u8 = 18;
 const SDR_DEFAULT_QUALITY: u8 = 23;
 
 /// Start of the name of the directory a run encodes in before the finished file
-/// is renamed to the output. A run that is killed leaves it behind.
+/// is renamed to the output. A run that is killed leaves it behind, and so does
+/// one that cannot do the renaming.
 const OUTPUT_TEMP_PREFIX: &str = ".speedy-tmp-";
 
 /// Whether `path` is named like the temporary directory of a run.
@@ -611,7 +612,16 @@ impl VideoProcessor {
         } else {
             self.encode(infos, profile_lut, &encoded)?;
         }
-        self.publish(&encoded)?;
+        ensure_not_interrupted()?;
+        if let Err(e) = self.publish(&encoded) {
+            // Hours of work, maybe: leave it to the user, not to the clean-up.
+            let _ = staging.keep();
+            return Err(e.context(format!(
+                "The video is finished, but could not be moved to {output}. It is kept as {kept} (if that folder was moved, look there for {OUTPUT_TEMP_PREFIX}*)",
+                output = self.output_path.display(),
+                kept = encoded.display()
+            )));
+        }
         if let Err(e) = staging.close() {
             log::warn!("Could not remove the temporary directory: {e}");
         }
@@ -752,7 +762,6 @@ impl VideoProcessor {
 
     /// Move the finished encode to the output path in one step.
     fn publish(&self, finished: &Path) -> Result<()> {
-        ensure_not_interrupted()?;
         // Look again: the encode may have taken hours.
         if let Some(permissions) = self.check_output()? {
             std::fs::set_permissions(finished, permissions)

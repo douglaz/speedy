@@ -85,8 +85,9 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 - Stitched and stabilized output has no audio.
 - The output has to be a regular file: links, devices and playlists (`.m3u8`,
   `.mpd`) are refused. The video is first written inside a private
-  `.speedy-tmp-*` directory next to it, which only a killed run leaves behind;
-  you can delete it.
+  `.speedy-tmp-*` directory next to it. A killed run leaves that behind, and you
+  can delete it; so does a run that cannot move the finished video out of it,
+  and says where the video is.
 - `--bitrate` replaces the constant quality of the preset or the default. ProRes
   takes neither flag.
 - Clips of different size or orientation are scaled and padded to one frame.

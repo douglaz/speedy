@@ -295,6 +295,38 @@ fn assert_unfinished_run_changes_nothing(route: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Something changes during the encode, so that the last step fails.
+#[cfg(unix)]
+#[test]
+fn a_finished_video_that_cannot_be_moved_is_kept() -> Result<()> {
+    for (change, folder) in [("mv out moved", "moved"), ("chmod 444 out/out.mp4", "out")] {
+        let clips = clips()?;
+        let dir = clips.path();
+        std::fs::create_dir(dir.join("out"))?;
+        std::fs::write(dir.join("out/out.mp4"), "old")?;
+        let path = std::env::var("PATH")?;
+        let hook = format!(
+            "case \"$1 $last\" in '-y '*/out.mp4) PATH='{path}' ffmpeg \"$@\" || exit; cd '{dir}'; {change}; exit;; esac",
+            dir = dir.display()
+        );
+        let run = hooked(dir, &hook)?
+            .args(["-i", "a.mp4", "-o", "out/out.mp4"])
+            .output()?;
+        let log = stderr(&run);
+        assert!(!run.status.success(), "{change}: {log}");
+        assert!(log.contains("The video is finished"), "{change}: {log}");
+        let folder = dir.join(folder);
+        assert_eq!(std::fs::read(folder.join("out.mp4"))?, b"old", "{change}");
+        let [staging, _] = &names(&folder)?[..] else {
+            anyhow::bail!("{change}: not kept: {log}");
+        };
+        assert!(log.contains(staging.as_str()), "{change}: {log}");
+        let kept = speedy_core::get_video_info(folder.join(staging).join("out.mp4"))?;
+        assert_eq!(kept.width, 128, "{change}");
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn a_failed_or_interrupted_run_leaves_the_output_alone() -> Result<()> {
