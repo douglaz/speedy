@@ -174,8 +174,12 @@ pub fn transform(
     // format is added by FFmpegCommand for encoder compatibility. The .trf is
     // referenced by filename (with current_dir) to dodge filtergraph path
     // escaping; the output is absolutized so current_dir doesn't redirect it.
+    //
+    // `copy` gives the filter frames of its own. The decoder still uses some of
+    // those it hands out, and when the filter gets both kinds, vid.stab writes
+    // over the wrong ones: single frames jump, differently in every run.
     let vf = format!(
-        "vidstabtransform=input={name}:smoothing={smoothing}:optzoom=1:interpol=bicubic,\
+        "copy,vidstabtransform=input={name}:smoothing={smoothing}:optzoom=1:interpol=bicubic,\
          unsharp=5:5:0.6:3:3:0.3",
         name = file_name_str(trf),
         smoothing = params.smoothing,

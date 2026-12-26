@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tempfile::TempDir;
 
 /// A temp dir with `a.mp4` and `b.mp4` (short clips with sound).
@@ -143,8 +143,8 @@ fn stabilizing_a_clip_with_sound_warns_that_audio_is_dropped() -> Result<()> {
     Ok(())
 }
 
-/// How much a typical frame differs from the next, away from the borders. This is
-/// the median, as vid.stab can miss the motion of a few frames in any run.
+/// The largest difference between neighbouring frames, away from the borders: one
+/// frame out of place is enough to make a video jump.
 fn jitter(video: &Path) -> Result<u64> {
     const FRAME: usize = 160 * 120;
     let run = Command::new("ffmpeg")
@@ -156,12 +156,11 @@ fn jitter(video: &Path) -> Result<u64> {
     let frames: Vec<_> = run.stdout.chunks_exact(FRAME).collect();
     ensure!(frames.len() > 20, "{log}", log = stderr(&run));
     let difference = |(&a, &b): (&u8, &u8)| u64::from(a.abs_diff(b));
-    let mut steps: Vec<u64> = frames
+    frames
         .windows(2)
         .map(|pair| pair[0].iter().zip(pair[1]).map(difference).sum())
-        .collect();
-    steps.sort_unstable();
-    Ok(steps[steps.len() / 2])
+        .max()
+        .context("no frames")
 }
 
 #[test]
