@@ -469,6 +469,23 @@ fn leftovers_of_killed_runs_are_not_inputs() -> Result<()> {
     assert!(run.status.success(), "{log}", log = stderr(&run));
     assert_eq!(names(&dir.join("out"))?, ["out.mp4"]);
 
+    // Nor when named themselves, under whatever name.
+    let staging = ".speedy-tmp-b81Zpe";
+    std::fs::copy(dir.join("a.mp4"), dir.join(staging).join("out.mp4"))?;
+    let dotted = format!("{staging}/.");
+    for (from, input) in [("", staging), ("", &dotted), (staging, ".")] {
+        let output = dir.join("refused.mp4");
+        let run = Command::new(env!("CARGO_BIN_EXE_speedy"))
+            .current_dir(dir.join(from))
+            .args(["-i", input, "-o"])
+            .arg(&output)
+            .output()?;
+        let log = stderr(&run);
+        assert!(!run.status.success(), "{input} in {from:?} was accepted");
+        assert!(log.contains("unfinished run"), "{input}: {log}");
+        assert!(!output.exists(), "{input}");
+    }
+
     // The file keeps the usual mode, or that of the output it replaces.
     #[cfg(unix)]
     {

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::{flag, low_level};
@@ -471,6 +471,15 @@ fn resolve_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in paths {
         if path.is_dir() {
+            // The real name: it may be given as `.` or through a link.
+            let real = path
+                .canonicalize()
+                .with_context(|| format!("Failed to resolve directory: {}", path.display()))?;
+            ensure!(
+                !is_output_temp(&real),
+                "Input {path} is the temporary directory of an unfinished run; name the video in it to use it anyway",
+                path = path.display()
+            );
             let mut dir_files: Vec<PathBuf> = std::fs::read_dir(path)
                 .with_context(|| format!("Failed to read directory: {}", path.display()))?
                 .filter_map(|entry| entry.ok().map(|e| e.path()))
