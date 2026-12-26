@@ -1,10 +1,125 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use regex::Regex;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::color::filter_quote;
+
+static INTERRUPTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
+
+/// Set this flag, for example from a signal handler, to stop the FFmpeg that is
+/// running and make the current and any later run fail after removing its
+/// temporary files.
+pub fn interrupt_flag() -> Arc<AtomicBool> {
+    INTERRUPTED.clone()
+}
+
+pub(crate) fn ensure_not_interrupted() -> Result<()> {
+    ensure!(!INTERRUPTED.load(Ordering::SeqCst), "Interrupted");
+    Ok(())
+}
+
+/// `ffmpeg` or `ffprobe`, cut off from our standard input. While it encodes,
+/// FFmpeg reads one-letter commands from there, terminal or not, and a `q` ends
+/// the output early with exit status 0.
+pub(crate) fn tool(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null());
+    command
+}
+
+/// Run `command` to its end, or until [`interrupt_flag`] is set.
+pub(crate) fn run(command: &mut Command) -> Result<ExitStatus> {
+    ensure_not_interrupted()?;
+    Running(command.spawn()?).wait()
+}
+
+/// Like [`Command::output`], but also ended by [`interrupt_flag`].
+pub(crate) fn capture(command: &mut Command) -> Result<Output> {
+    ensure_not_interrupted()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = Running(command.spawn()?);
+    let stdout = read_all(child.0.stdout.take());
+    let stderr = read_all(child.0.stderr.take());
+    let status = child.wait();
+    let (stdout, stderr) = (stdout.join(), stderr.join());
+    Ok(Output {
+        status: status?,
+        stdout: stdout.map_err(|_| anyhow!("The stdout reader panicked"))??,
+        stderr: stderr.map_err(|_| anyhow!("The stderr reader panicked"))??,
+    })
+}
+
+/// Read `pipe` to its end on a thread, so that a full pipe never blocks.
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    })
+}
+
+/// A process that is killed, if it still runs, and reaped when dropped, so that
+/// no way out of a run can leave it behind.
+struct Running(Child);
+
+impl Running {
+    /// Wait for the process to end, or until [`interrupt_flag`] is set. Either
+    /// way it is gone afterwards.
+    fn wait(mut self) -> Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            ensure_not_interrupted()?;
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Both do nothing for a process that `wait` has seen the end of.
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+            log::warn!("Could not stop process {pid}: {e}", pid = self.0.id());
+        }
+    }
+}
+
+/// How the encoder is told to spend bits. One or the other: with both, x264 and
+/// x265 ignore the bitrate, and VP9 and AV1 only cap the quality with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateControl {
+    /// Constant quality (`-crf`).
+    Crf(u8),
+    /// Average bitrate in Mbps (`-b:v`).
+    Bitrate(u32),
+}
+
+impl RateControl {
+    /// Whether to send this to `codec`. `-crf` only goes to encoders measured to
+    /// act on it; others ignore it (ProRes, rav1e, the hardware ones).
+    pub(crate) fn suits(self, codec: &str) -> bool {
+        match self {
+            // FFmpeg only hands SVT-AV1 a CRF above 0; 0 means its default.
+            Self::Crf(0) if codec == "libsvtav1" => false,
+            Self::Crf(_) => matches!(
+                codec,
+                "libx264" | "libx265" | "libvpx-vp9" | "libaom-av1" | "libsvtav1"
+            ),
+            // FFmpeg reads `-b:v 0` as unset. Every ProRes encoder (prores,
+            // prores_aw, prores_ks, ...) takes its bit budget from the profile.
+            Self::Bitrate(mbps) => mbps != 0 && codec != "copy" && !codec.starts_with("prores"),
+        }
+    }
+}
 
 /// FFmpeg command builder with fluent interface
 #[derive(Debug, Clone)]
@@ -15,8 +130,7 @@ pub struct FFmpegCommand {
     audio_filters: Vec<String>,
     video_codec: Option<String>,
     audio_codec: Option<String>,
-    bitrate: Option<u32>,
-    quality: Option<u8>,
+    rate: Option<RateControl>,
     preset: Option<String>,
     threads: Option<usize>,
     overwrite: bool,
@@ -62,8 +176,7 @@ impl FFmpegCommand {
             audio_filters: Vec::new(),
             video_codec: None,
             audio_codec: None,
-            bitrate: None,
-            quality: None,
+            rate: None,
             preset: None,
             threads: None,
             overwrite: false,
@@ -151,15 +264,27 @@ impl FFmpegCommand {
         self
     }
 
-    /// Set video bitrate in Mbps
-    pub fn bitrate(mut self, mbps: u32) -> Self {
-        self.bitrate = Some(mbps);
+    /// Set the rate control; `None` leaves it to the encoder.
+    pub fn rate_control(mut self, rate: Option<RateControl>) -> Self {
+        self.rate = rate;
         self
     }
 
-    /// Set quality (CRF value, 0-51 for x264/x265)
-    pub fn quality(mut self, crf: u8) -> Self {
-        self.quality = Some(crf);
+    /// Set video bitrate in Mbps. Replaces a quality set earlier.
+    pub fn bitrate(self, mbps: u32) -> Self {
+        self.rate_control(Some(RateControl::Bitrate(mbps)))
+    }
+
+    /// Set quality (CRF value, 0-51 for x264/x265). Replaces a bitrate set
+    /// earlier.
+    pub fn quality(self, crf: u8) -> Self {
+        self.rate_control(Some(RateControl::Crf(crf)))
+    }
+
+    /// Write to `path` instead. Its extension must be the original one, which
+    /// [`preserve_metadata`](Self::preserve_metadata) has already looked at.
+    pub(crate) fn output(mut self, path: &Path) -> Self {
+        self.output = path.to_path_buf();
         self
     }
 
@@ -208,8 +333,13 @@ impl FFmpegCommand {
     /// rate: a speed-up then drops frames (a shorter clip at a normal fps) and a
     /// slow-down duplicates them. Pass `None` to keep the raw retimed stream.
     ///
-    /// If `has_audio` is false, only video speed is adjusted.
+    /// If `has_audio` is false, only video speed is adjusted. A multiplier that
+    /// is not positive and finite is ignored with a warning.
     pub fn speed(mut self, multiplier: f64, has_audio: bool, output_fps: Option<&str>) -> Self {
+        if !(multiplier.is_finite() && multiplier > 0.0) {
+            log::warn!("Ignoring invalid speed {multiplier}; expected a positive, finite number");
+            return self;
+        }
         if multiplier != 1.0 {
             // Video speed adjustment. Speed factors are written with `{}`, the
             // shortest exact form, never rounded: 1/6 as 0.1667 stretches the
@@ -226,27 +356,17 @@ impl FFmpegCommand {
 
             // Audio speed adjustment (with pitch correction) - only if audio exists
             if has_audio {
-                if (0.5..=2.0).contains(&multiplier) {
-                    self.audio_filters.push(format!("atempo={multiplier}"));
-                } else {
-                    // For speeds outside 0.5-2.0 range, chain multiple atempo filters
-                    let mut current = multiplier;
-                    while current > 2.0 {
-                        self.audio_filters.push("atempo=2.0".to_string());
-                        current /= 2.0;
-                    }
-                    if current > 1.0 {
-                        self.audio_filters.push(format!("atempo={current}"));
-                    }
-
-                    while current < 0.5 {
-                        self.audio_filters.push("atempo=0.5".to_string());
-                        current *= 2.0;
-                    }
-                    if current < 1.0 {
-                        self.audio_filters.push(format!("atempo={current}"));
-                    }
+                // One atempo covers 0.5-2.0; chain them for anything beyond.
+                let mut rest = multiplier;
+                while rest > 2.0 {
+                    self.audio_filters.push("atempo=2.0".to_string());
+                    rest /= 2.0;
                 }
+                while rest < 0.5 {
+                    self.audio_filters.push("atempo=0.5".to_string());
+                    rest *= 2.0;
+                }
+                self.audio_filters.push(format!("atempo={rest}"));
             }
         }
         self
@@ -274,14 +394,10 @@ impl FFmpegCommand {
         self
     }
 
-    /// Apply a 3D LUT. The path is single-quoted (with embedded `'` escaped as
-    /// `'\''`) so commas/colons/spaces in the filename aren't parsed as
-    /// filtergraph syntax. For an absolute path whose *directory* has special
-    /// characters (e.g. a Windows drive), pair this with `current_dir` and pass
-    /// the basename (see `VideoProcessor::apply_grade`).
+    /// Apply a 3D LUT.
     pub fn lut3d(mut self, lut_file: impl AsRef<Path>) -> Self {
-        let escaped = lut_file.as_ref().to_string_lossy().replace('\'', "'\\''");
-        self.video_filters.push(format!("lut3d=file='{escaped}'"));
+        let file = filter_quote(&lut_file.as_ref().to_string_lossy());
+        self.video_filters.push(format!("lut3d=file={file}"));
         self
     }
 
@@ -418,12 +534,16 @@ impl FFmpegCommand {
         self
     }
 
-    /// Apply selective color adjustments
+    /// Apply CMYK adjustments to color ranges, given as
+    /// `"reds=c:m:y:k,yellows=c:m:y:k,..."`. FFmpeg spells that
+    /// `reds='c m y k':yellows='c m y k'`.
     pub fn selective_color(mut self, config: &str) -> Self {
-        // Selective color allows adjustment of specific color ranges
-        // Format: "reds=r:g:b:n,yellows=r:g:b:n,..."
+        let options = config
+            .replace(':', " ")
+            .replace('=', "='")
+            .replace(',', "':");
         self.video_filters
-            .push(format!("selectivecolor={}", config));
+            .push(format!("selectivecolor={options}'"));
         self
     }
 
@@ -467,7 +587,7 @@ impl FFmpegCommand {
 
     /// Build the FFmpeg command
     pub fn build(&self) -> Command {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = tool("ffmpeg");
 
         // Run from the configured working directory, if any.
         if let Some(ref dir) = self.working_dir {
@@ -601,13 +721,14 @@ impl FFmpegCommand {
             cmd.args(["-c:a", codec]);
         }
 
-        // Quality settings
-        if let Some(crf) = self.quality {
-            cmd.args(["-crf", &crf.to_string()]);
-        }
-
-        if let Some(bitrate) = self.bitrate {
-            cmd.args(["-b:v", &format!("{}M", bitrate)]);
+        match self.rate {
+            Some(RateControl::Crf(crf)) => {
+                cmd.args(["-crf", &crf.to_string()]);
+            }
+            Some(RateControl::Bitrate(mbps)) => {
+                cmd.args(["-b:v", &format!("{mbps}M")]);
+            }
+            None => {}
         }
 
         if let Some(ref preset) = self.preset {
@@ -652,10 +773,12 @@ impl FFmpegCommand {
         let cmd_string = format!("{:?}", cmd);
         log::debug!("Raw command: {}", cmd_string);
 
-        let mut child = cmd.spawn().context("Failed to spawn FFmpeg process")?;
+        ensure_not_interrupted()?;
+        let mut child = Running(cmd.spawn().context("Failed to spawn FFmpeg process")?);
 
         // Set up progress monitoring
         let stderr = child
+            .0
             .stderr
             .take()
             .ok_or_else(|| anyhow::anyhow!("Failed to capture stderr"))?;
@@ -712,7 +835,7 @@ impl FFmpegCommand {
         });
 
         // Process progress updates
-        thread::spawn(move || {
+        let progress_thread = thread::spawn(move || {
             while let Ok((progress, _message)) = rx.recv() {
                 if progress > 0.0 {
                     progress_callback(progress, format!("Processing: {:.1}%", progress));
@@ -721,12 +844,17 @@ impl FFmpegCommand {
         });
 
         // Wait for FFmpeg to complete
-        let status = child.wait().context("Failed to wait for FFmpeg process")?;
+        let status = child.wait();
 
-        // Wait for reader thread to finish and get all output
+        // Wait for both threads to finish, interrupted or not, and get all
+        // output. FFmpeg is gone, which ends the first and that the second.
         let all_output = reader_thread
             .join()
             .unwrap_or_else(|_| String::from("Failed to get output"));
+        if progress_thread.join().is_err() {
+            log::warn!("The progress callback panicked");
+        }
+        let status = status.context("Failed to wait for FFmpeg process")?;
 
         if !status.success() {
             log::error!("FFmpeg failed with output:\n{}", all_output);
@@ -755,7 +883,7 @@ pub fn is_mp4_family(path: &Path) -> bool {
 
 /// Check if FFmpeg is available and return version info
 pub fn check_ffmpeg() -> Result<String> {
-    let output = Command::new("ffmpeg")
+    let output = tool("ffmpeg")
         .arg("-version")
         .output()
         .context("FFmpeg not found. Please install FFmpeg.")?;
@@ -771,20 +899,29 @@ pub fn check_ffmpeg() -> Result<String> {
     }
 }
 
+/// Make a path absolute (without requiring it to exist), falling back to the
+/// path as-is. Lets us change ffmpeg's working directory for the LUT/vidstab
+/// path tricks without redirecting relative input/output paths,
+/// and keeps `12:30.mp4` from being read as a URL with protocol `12`.
+pub(crate) fn absolutize(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Get video metadata using ffprobe
 pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path.as_ref())
-        .output()
-        .context("Failed to run ffprobe")?;
+    let output = capture(
+        tool("ffprobe")
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(absolutize(path.as_ref())),
+    )
+    .context("Failed to run ffprobe")?;
 
     // ffprobe failed (missing/corrupt file, etc.): don't silently return zeroed
     // metadata, which would feed a bogus 0x0 / 0fps plan into the pipeline.
@@ -1120,6 +1257,18 @@ mod tests {
         );
         assert!(fc.contains("[0:a]atempo=2.0,atempo=2[a]"), "fc: {fc}");
         Ok(())
+    }
+
+    #[test]
+    fn unusable_speeds_are_ignored_instead_of_looping_forever() {
+        for speed in [0.0, -1.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let args = args_of(
+                &FFmpegCommand::new("in.mp4", "out.mp4")
+                    .speed(speed, true, None)
+                    .build(),
+            );
+            assert_eq!(filter_complex(&args), None, "speed {speed}");
+        }
     }
 
     #[test]

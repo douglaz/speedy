@@ -1,12 +1,16 @@
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
+use std::fs::{Metadata, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
+use crate::ffmpeg_wrapper::{absolutize, capture, ensure_not_interrupted, tool};
 use crate::stabilize::{self, VidstabParams};
 use crate::{
-    ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, VideoInfo, WorkingColor,
-    check_ffmpeg, get_video_info,
+    ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, RateControl, VideoInfo,
+    WorkingColor, check_ffmpeg, get_video_info,
 };
 
 // Type alias for color balance values (shadows RGB, midtones RGB, highlights RGB)
@@ -17,6 +21,17 @@ type ColorBalanceValues = (f32, f32, f32, f32, f32, f32, f32, f32, f32);
 const HDR_DEFAULT_QUALITY: u8 = 18;
 /// CRF used for Rec.709 output when no quality is set.
 const SDR_DEFAULT_QUALITY: u8 = 23;
+
+/// Start of the name of the directory a run encodes in before the finished file
+/// is renamed to the output. A run that is killed leaves it behind, and so does
+/// one that cannot do the renaming.
+const OUTPUT_TEMP_PREFIX: &str = ".speedy-tmp-";
+
+/// Whether `path` is named like the temporary directory of a run.
+pub fn is_output_temp(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(OUTPUT_TEMP_PREFIX))
+}
 
 /// DJI's conversion LUTs from `luts/`, compiled in so installed binaries
 /// (release archives, the Nix package) have them without a checkout.
@@ -45,6 +60,13 @@ pub struct ProbedInputs {
     pub profile_lut: Option<PathBuf>,
 }
 
+/// The Rec.709 LUT of a log profile. A built-in one is a temp file that goes
+/// away when this is dropped, so it has to outlive the ffmpeg that reads it.
+struct ProfileLut {
+    path: PathBuf,
+    _temp: Option<TempDir>,
+}
+
 pub struct VideoProcessor {
     /// One or more input clips. When more than one is given they are stitched
     /// together (in order) into a single output via the concat filter, with each
@@ -55,9 +77,12 @@ pub struct VideoProcessor {
     /// `None` picks the default for the output colour (libx264 for Rec.709,
     /// libx265 for HDR).
     codec: Option<String>,
+    /// Asked for explicitly; at most one of the two may be set.
     bitrate: Option<u32>,
-    /// `None` picks the default for the output colour.
     quality: Option<u8>,
+    /// Used when neither is set. `None` picks the default CRF for the output
+    /// colour.
+    preset_rate: Option<RateControl>,
     contrast: f32,
     saturation: f32,
     color: ColorPipeline,
@@ -110,6 +135,7 @@ impl VideoProcessor {
             codec: None,
             bitrate: None,
             quality: None,
+            preset_rate: None,
             contrast: 1.0,
             saturation: 1.0,
             color: ColorPipeline::default(),
@@ -178,11 +204,15 @@ impl VideoProcessor {
         self
     }
 
+    /// Average bitrate in Mbps, instead of a constant quality. Overrides a
+    /// preset; refused together with [`quality`](Self::quality).
     pub fn bitrate(mut self, mbps: u32) -> Self {
         self.bitrate = Some(mbps);
         self
     }
 
+    /// Constant quality (CRF). Overrides a preset; refused together with
+    /// [`bitrate`](Self::bitrate).
     pub fn quality(mut self, crf: u8) -> Self {
         self.quality = Some(crf);
         self
@@ -246,6 +276,11 @@ impl VideoProcessor {
         self
     }
 
+    pub(crate) fn preset_rate(mut self, rate: RateControl) -> Self {
+        self.preset_rate = Some(rate);
+        self
+    }
+
     fn effective_codec(&self) -> &str {
         match &self.codec {
             Some(codec) => codec,
@@ -254,12 +289,37 @@ impl VideoProcessor {
         }
     }
 
-    fn effective_quality(&self) -> u8 {
-        self.quality.unwrap_or(if self.color.is_hdr() {
+    /// The one rate control of this run: the explicit one, else the preset's,
+    /// else the default CRF. An explicit one the encoder would not act on is
+    /// refused; a default is left out (`None`).
+    fn effective_rate(&self) -> Result<Option<RateControl>> {
+        let requested = match (self.quality, self.bitrate) {
+            (Some(_), Some(_)) => bail!(
+                "--quality and --bitrate cannot be combined: choose a constant quality or an average bitrate"
+            ),
+            (Some(crf), None) => Some(RateControl::Crf(crf)),
+            (None, Some(mbps)) => Some(RateControl::Bitrate(mbps)),
+            (None, None) => None,
+        };
+        let default = RateControl::Crf(if self.color.is_hdr() {
             HDR_DEFAULT_QUALITY
         } else {
             SDR_DEFAULT_QUALITY
-        })
+        });
+        let codec = self.effective_codec();
+        let rate = requested.or(self.preset_rate).unwrap_or(default);
+        if rate.suits(codec) {
+            return Ok(Some(rate));
+        }
+        match requested {
+            Some(RateControl::Crf(0)) if codec == "libsvtav1" => {
+                bail!("--quality must be at least 1 with codec {codec}")
+            }
+            Some(RateControl::Crf(_)) => bail!("--quality is not supported with codec {codec}"),
+            Some(RateControl::Bitrate(0)) => bail!("--bitrate must be at least 1"),
+            Some(RateControl::Bitrate(_)) => bail!("--bitrate has no effect with codec {codec}"),
+            None => Ok(None),
+        }
     }
 
     /// Check the configuration without touching any file or running ffmpeg.
@@ -278,6 +338,10 @@ impl VideoProcessor {
                 self.lut_space.is_none(),
                 "--lut-space only applies to HDR output (--output-color hlg); Rec.709 output applies the LUT as-is"
             );
+            if let Some(spec) = &self.selective_color {
+                validate_selective_color(spec)?;
+            }
+            self.effective_rate()?;
             return Ok(());
         }
 
@@ -329,6 +393,7 @@ impl VideoProcessor {
             }
             bail!("HDR output requires HEVC Main 10 (--codec h265); {codec} cannot carry it");
         }
+        self.effective_rate()?;
 
         if let Some(stops) = self.exposure {
             ensure!(
@@ -445,14 +510,17 @@ impl VideoProcessor {
     /// come from the copies compiled into the binary. A missing profile LUT is
     /// not fatal: we log a warning and skip the color conversion rather than
     /// aborting, letting the other preset adjustments still apply.
-    fn get_profile_lut(&self) -> Option<PathBuf> {
+    fn get_profile_lut(&self) -> Option<ProfileLut> {
         let lut_path = self.profile_lut_path()?;
         if lut_path.exists() {
-            return Some(lut_path);
+            return Some(ProfileLut {
+                path: lut_path,
+                _temp: None,
+            });
         }
         let name = lut_path.file_name()?.to_str()?;
-        if let Some(path) = embedded_lut(name, &user_cache_dir()) {
-            return Some(path);
+        if let Some(lut) = embedded_lut(name) {
+            return Some(lut);
         }
         log::warn!(
             "{label} LUT not found at {path}; skipping color conversion",
@@ -465,7 +533,7 @@ impl VideoProcessor {
     /// The profile LUT to apply, looked up only when it would be used: an
     /// explicit `--lut` replaces it, and the HDR route never takes a Rec.709
     /// LUT.
-    fn wanted_profile_lut(&self) -> Option<PathBuf> {
+    fn wanted_profile_lut(&self) -> Option<ProfileLut> {
         if self.lut_file.is_some() || self.color.is_hdr() {
             return None;
         }
@@ -480,7 +548,9 @@ impl VideoProcessor {
             InputColor::DjiDLogM => "luts/dji_dlogm_to_rec709.cube",
             InputColor::SLog => "luts/sony_slog_to_rec709.cube",
             InputColor::CLog => "luts/canon_clog_to_rec709.cube",
-            _ => return None,
+            InputColor::VLog => "luts/panasonic_vlog_to_rec709.cube",
+            InputColor::FLog => "luts/fujifilm_flog_to_rec709.cube",
+            InputColor::Standard => return None,
         };
         Some(PathBuf::from(path))
     }
@@ -499,6 +569,7 @@ impl VideoProcessor {
 
         // Refuse an unsupported configuration before any ffmpeg work.
         self.validate()?;
+        self.check_output()?;
 
         // Check FFmpeg availability
         let ffmpeg_version = check_ffmpeg()?;
@@ -507,10 +578,13 @@ impl VideoProcessor {
             color::ensure_ocio_filter()?;
         }
 
-        // Get video info from the first clip (all stitched clips are assumed to
-        // share the same format, as they come from the same camera/source).
         log::info!("Analyzing input video...");
-        let info = get_video_info(&self.inputs[0])?;
+        let infos = self
+            .inputs
+            .iter()
+            .map(get_video_info)
+            .collect::<Result<Vec<_>>>()?;
+        let info = &infos[0];
         log::info!(
             "Video info: {}x{}, {:.2} fps, {:.2}s duration, rotation: {}°, audio: {}",
             info.width,
@@ -527,22 +601,44 @@ impl VideoProcessor {
             log::warn!("stabilize_smoothing has no effect without stabilization enabled");
         }
 
+        let profile_lut = self.wanted_profile_lut();
+        let profile_lut = profile_lut.as_ref().map(|lut| lut.path.as_path());
+        let (staging, encoded) = self.create_staging()?;
+
         // Stabilization needs a different pipeline (per-clip, two-pass vidstab),
         // so route it out before building the single stitch/grade command.
         if self.stabilize {
-            return self.process_stabilized(&info);
+            self.encode_stabilized(&infos, profile_lut, &encoded)?;
+        } else {
+            self.encode(infos, profile_lut, &encoded)?;
+        }
+        ensure_not_interrupted()?;
+        if let Err(e) = self.publish(&encoded) {
+            // Hours of work, maybe: leave it to the user, not to the clean-up.
+            let _ = staging.keep();
+            return Err(e.context(format!(
+                "The video is finished, but could not be moved to {output}. It is kept as {kept} (if that folder was moved, look there for {OUTPUT_TEMP_PREFIX}*)",
+                output = self.output_path.display(),
+                kept = encoded.display()
+            )));
+        }
+        if let Err(e) = staging.close() {
+            log::warn!("Could not remove the temporary directory: {e}");
         }
 
-        // When multiple clips are given, probe every clip so we can pick a
-        // common output resolution and sum the durations (for the progress bar).
-        let infos = if self.inputs.len() > 1 {
-            self.inputs
-                .iter()
-                .map(get_video_info)
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            vec![info.clone()]
-        };
+        log::info!("Video processing completed successfully!");
+        log::info!("Output saved to: {:?}", self.output_path);
+        Ok(())
+    }
+
+    /// The unstabilized route: one ffmpeg command, written to `output`.
+    fn encode(
+        &self,
+        infos: Vec<VideoInfo>,
+        profile_lut: Option<&Path>,
+        output: &Path,
+    ) -> Result<()> {
+        let info = &infos[0];
         // Probe the first video stream's frame rate specifically, so a file
         // whose first stream is audio/data does not feed a bogus fps into
         // the concat graph.
@@ -551,13 +647,15 @@ impl VideoProcessor {
         } else {
             String::new()
         };
-        let target_fps = self.resolve_target_fps(&info)?;
-        let cmd = self.plan(&ProbedInputs {
-            infos,
-            stitch_fps,
-            target_fps,
-            profile_lut: self.wanted_profile_lut(),
-        })?;
+        let target_fps = self.resolve_target_fps(info)?;
+        let cmd = self
+            .plan(&ProbedInputs {
+                infos,
+                stitch_fps,
+                target_fps,
+                profile_lut: profile_lut.map(Path::to_path_buf),
+            })?
+            .output(output);
 
         // Set up progress bar
         let pb = ProgressBar::new(100);
@@ -577,12 +675,104 @@ impl VideoProcessor {
             } else {
                 pb_clone.set_message(message);
             }
-        })?;
+        })
+    }
 
-        log::info!("Video processing completed successfully!");
-        log::info!("Output saved to: {:?}", self.output_path);
+    /// Check that the output path is free, or a regular file that is safe to
+    /// replace, and return the metadata of that file. Inputs are compared as
+    /// files, not as names, so `..`, symlinks and hard links are caught too.
+    fn check_output(&self) -> Result<Option<Metadata>> {
+        let path = &self.output_path;
+        let output = path.display();
+        ensure!(
+            !is_output_temp(path),
+            "Output {output} is named like speedy's own temporary files ({OUTPUT_TEMP_PREFIX}*); choose another name"
+        );
+        // Their other files would be named after the temporary one.
+        let playlist = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u8") || ext.eq_ignore_ascii_case("mpd"));
+        ensure!(
+            !playlist,
+            "Output {output} would be a playlist with separate segment files, which is not supported; choose a single-file format such as .mp4"
+        );
+        if path.is_file() {
+            for input in &self.inputs {
+                let same = match same_file::is_same_file(input, path) {
+                    // An input that is gone is not the output.
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    same => same.with_context(|| {
+                        format!(
+                            "Could not compare input {input} with output {output}",
+                            input = input.display()
+                        )
+                    })?,
+                };
+                ensure!(
+                    !same,
+                    "Output {output} is also an input ({input}) and would be overwritten; choose another output, or remove it if it is left over from an earlier run",
+                    input = input.display()
+                );
+            }
+        }
+        let existing = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            existing => existing.with_context(|| format!("Could not check output {output}"))?,
+        };
+        ensure!(
+            existing.is_file(),
+            "Output {output} exists and is not a regular file (it is a link, directory or device); choose another output"
+        );
+        let permissions = existing.permissions();
+        ensure!(!permissions.readonly(), "Output {output} is read-only");
+        // Those are the owner's, the group's and the others' rights. Only
+        // opening the file tells ours: a rename needs none, and would replace
+        // a file that someone else keeps in a shared directory.
+        let mut options = OpenOptions::new();
+        options.write(true);
+        // Should it have become a link or a FIFO just now: fail, do not wait.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        options
+            .open(path)
+            .with_context(|| format!("No write access to the existing output {output}"))?;
+        Ok(Some(existing))
+    }
 
-        Ok(())
+    /// Create the directory this run encodes into, removed again when dropped,
+    /// and name the file to write there. The directory is next to the output, so
+    /// that the file can be renamed over it, and closed to others, so that they
+    /// cannot put a link in the file's place before ffmpeg opens it. The file
+    /// has the output's extension, from which ffmpeg picks the container.
+    fn create_staging(&self) -> Result<(TempDir, PathBuf)> {
+        let output = absolutize(&self.output_path);
+        let parent = output
+            .parent()
+            .with_context(|| format!("Invalid output path {path}", path = output.display()))?;
+        let staging = private_temp_dir(OUTPUT_TEMP_PREFIX, parent)?;
+        let mut file = staging.path().join("out");
+        if let Some(extension) = output.extension() {
+            file.set_extension(extension);
+        }
+        Ok((staging, file))
+    }
+
+    /// Move the finished encode to the output path in one step.
+    fn publish(&self, finished: &Path) -> Result<()> {
+        // Look again: the encode may have taken hours.
+        if let Some(old) = self.check_output()? {
+            copy_access(&self.output_path, &old, finished)
+                .context("Failed to copy the permissions of the old output")?;
+        }
+        std::fs::rename(finished, &self.output_path).with_context(|| {
+            format!(
+                "Failed to move the finished video to {output}",
+                output = self.output_path.display()
+            )
+        })
     }
 
     /// Build the single ffmpeg command for an unstabilized run from already
@@ -603,13 +793,7 @@ impl VideoProcessor {
         let stitch_plan = if self.inputs.len() > 1 {
             let infos = &probed.infos;
             let total: f64 = infos.iter().map(|i| i.duration).sum();
-            // Target the smallest display size across clips so nothing is
-            // upscaled; clips of other sizes are scaled to fit and padded.
-            let (width, height) = infos
-                .iter()
-                .map(|i| target_dimensions(i, self.auto_rotate))
-                .reduce(|(aw, ah), (bw, bh)| (aw.min(bw), ah.min(bh)))
-                .unwrap_or((info.width, info.height));
+            let (width, height) = common_dimensions(infos, self.auto_rotate);
             log::info!(
                 "Stitching {} clips ({total:.2}s total) at {width}x{height} into {:?}",
                 self.inputs.len(),
@@ -638,7 +822,7 @@ impl VideoProcessor {
             FFmpegCommand::new(&abs_inputs[0], &abs_output)
         }
         .video_codec(self.effective_codec())
-        .quality(self.effective_quality())
+        .rate_control(self.effective_rate()?)
         .overwrite()
         .preserve_metadata();
 
@@ -646,11 +830,6 @@ impl VideoProcessor {
             cmd = cmd
                 .concat_normalize(width, height, &probed.stitch_fps)
                 .total_duration(total);
-        }
-
-        // Set bitrate if specified
-        if let Some(bitrate) = self.bitrate {
-            cmd = cmd.bitrate(bitrate);
         }
 
         // Set threads if specified
@@ -680,7 +859,7 @@ impl VideoProcessor {
             self.apply_hdr_grade(cmd, &probed.infos, target_fps)
         } else {
             // Apply the grade: speed, LUT, dehaze, colour, rotation, scaling, etc.
-            Ok(self.apply_grade_with_lut(cmd, info, target_fps, probed.profile_lut.clone()))
+            Ok(self.apply_grade(cmd, info, target_fps, probed.profile_lut.as_deref()))
         }
     }
 
@@ -726,7 +905,7 @@ impl VideoProcessor {
         }
 
         // Reference the LUT by basename from its own directory, as on the
-        // Rec.709 route (see apply_grade_with_lut).
+        // Rec.709 route (see apply_grade).
         let lut_name = match &self.lut_file {
             Some(lut) => {
                 if let Some(parent) = lut.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -782,21 +961,10 @@ impl VideoProcessor {
     /// by the single-command path and the per-clip stabilization path.
     fn apply_grade(
         &self,
-        cmd: FFmpegCommand,
-        info: &crate::VideoInfo,
-        target_fps: Option<&str>,
-    ) -> FFmpegCommand {
-        self.apply_grade_with_lut(cmd, info, target_fps, self.wanted_profile_lut())
-    }
-
-    /// [`apply_grade`](Self::apply_grade) with the profile LUT lookup already
-    /// done by the caller.
-    fn apply_grade_with_lut(
-        &self,
         mut cmd: FFmpegCommand,
         info: &crate::VideoInfo,
         target_fps: Option<&str>,
-        profile_lut: Option<PathBuf>,
+        profile_lut: Option<&Path>,
     ) -> FFmpegCommand {
         // Speed (resampled to the target fps so a speed-up drops frames).
         if self.speed_multiplier != 1.0 {
@@ -814,7 +982,7 @@ impl VideoProcessor {
         // colons/backslashes/commas (Windows drives, odd dirs) isn't mis-parsed
         // as filtergraph syntax. Input/output paths are absolute, so changing
         // the working directory is safe.
-        let lut = self.lut_file.clone().or(profile_lut);
+        let lut = self.lut_file.as_deref().or(profile_lut);
         if let Some(lut) = lut {
             if self.lut_file.is_none() {
                 log::info!(
@@ -830,7 +998,7 @@ impl VideoProcessor {
                 (Some(parent), Some(name)) => {
                     cmd = cmd.current_dir(absolutize(parent)).lut3d(name);
                 }
-                _ => cmd = cmd.lut3d(&lut),
+                _ => cmd = cmd.lut3d(lut),
             }
         }
 
@@ -895,149 +1063,90 @@ impl VideoProcessor {
     /// and stabilized independently before concatenation, so smoothing never
     /// crosses a cut (no artificial pan at boundaries). Motion is detected on a
     /// brightness-normalized copy so exposure (EV) changes don't induce shake.
-    /// Stabilized output is video-only.
-    fn process_stabilized(&self, info: &crate::VideoInfo) -> Result<()> {
+    /// Stabilized output is video-only, and written to `output`.
+    fn encode_stabilized(
+        &self,
+        infos: &[VideoInfo],
+        profile_lut: Option<&Path>,
+        output: &Path,
+    ) -> Result<()> {
         if self.hw_accel {
             log::warn!(
                 "--hw-accel is not applied on the stabilization path; grade/detect/transform use the software codec"
             );
         }
-        let params = VidstabParams {
-            smoothing: self
-                .stabilize_smoothing
-                .unwrap_or(VidstabParams::default().smoothing),
-            ..VidstabParams::default()
-        };
-        let target_fps = self.resolve_target_fps(info)?;
-        // High-quality intermediates so the extra encode generation before the
-        // warp does not visibly degrade the grade.
-        let inter_q = self.effective_quality().min(16);
-
-        // Unique per-call temp dir: the pid alone collides across concurrent
-        // VideoProcessor runs in one process, which would clobber intermediates.
-        let nonce = STAB_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!(
-            "speedy-stab-{pid}-{nonce}",
-            pid = std::process::id()
-        ));
-        std::fs::create_dir_all(&tmp)
-            .with_context(|| format!("Failed to create temp dir {}", tmp.display()))?;
-
-        let result = self.run_stabilize(info, &tmp, &params, target_fps.as_deref(), inter_q);
-
-        if let Err(e) = std::fs::remove_dir_all(&tmp) {
-            log::debug!("could not clean temp dir {tmp}: {e}", tmp = tmp.display());
-        }
-        result?;
-
-        log::info!("Video processing completed successfully!");
-        log::info!("Output saved to: {:?}", self.output_path);
-        Ok(())
-    }
-
-    /// Inner stabilization driver (grade -> detect -> transform [-> concat]),
-    /// writing intermediates under `tmp`.
-    fn run_stabilize(
-        &self,
-        info: &crate::VideoInfo,
-        tmp: &Path,
-        params: &VidstabParams,
-        target_fps: Option<&str>,
-        inter_q: u8,
-    ) -> Result<()> {
-        // Final-encode settings, mirrored so --bitrate/--threads are honored.
-        let enc = stabilize::EncodeOpts {
-            codec: self.effective_codec(),
-            quality: self.effective_quality(),
-            bitrate: self.bitrate,
-            threads: self.threads,
-        };
-        // Matroska intermediates accept every codec speedy supports (incl.
-        // ProRes/VP9/AV1), unlike an `.mp4` intermediate.
-        if self.inputs.len() == 1 {
-            log::info!(
-                "Stabilizing (two-pass vidstab, smoothing={})",
-                params.smoothing
-            );
-            let graded = tmp.join("graded_0.mkv");
-            let mut clip_info = info.clone();
-            clip_info.has_audio = false;
-            let mut cmd = FFmpegCommand::new(absolutize(&self.inputs[0]), &graded)
-                .video_codec(self.effective_codec())
-                .quality(inter_q)
-                .video_only()
-                .overwrite();
-            if let Some(threads) = self.threads {
-                cmd = cmd.threads(threads);
-            }
-            self.apply_grade(cmd, &clip_info, target_fps)
-                .execute(|_, _| {})?;
-            let trf = tmp.join("t_0.trf");
-            stabilize::detect(&graded, &trf, params, RETRY_ATTEMPTS)?;
-            stabilize::transform(
-                &graded,
-                &self.output_path,
-                &trf,
-                &enc,
-                params,
-                RETRY_ATTEMPTS,
-            )?;
-            return Ok(());
-        }
-
-        // Stitch + stabilize: grade and stabilize each clip independently.
-        let infos = self
-            .inputs
-            .iter()
-            .map(get_video_info)
-            .collect::<Result<Vec<_>>>()?;
-        let (width, height) = infos
-            .iter()
-            .map(|i| target_dimensions(i, self.auto_rotate))
-            .reduce(|(aw, ah), (bw, bh)| (aw.min(bw), ah.min(bh)))
-            .unwrap_or((info.width, info.height));
-        log::info!(
-            "Stabilizing {count} clips per-segment at {width}x{height} (two-pass vidstab, smoothing={smoothing})",
-            count = self.inputs.len(),
-            smoothing = params.smoothing
-        );
         if infos.iter().any(|i| i.has_audio) {
             log::warn!(
-                "Some clips have audio, but stabilized stitched output is video-only; audio will be dropped"
+                "The input has audio, but stabilized output is video-only; audio will be dropped"
             );
         }
-        // Normalize every segment to a common frame rate so the stream-copy
-        // concat sees matching time bases (mirrors the non-stabilized path).
-        let common_fps = probe_video_fps(&self.inputs[0], info.fps);
+        let mut params = VidstabParams::default();
+        if let Some(smoothing) = self.stabilize_smoothing {
+            params.smoothing = smoothing;
+        }
+        let target_fps = self.resolve_target_fps(&infos[0])?;
+        // Final-encode settings, mirrored so --quality/--bitrate/--threads
+        // are honored.
+        let enc = stabilize::EncodeOpts {
+            codec: self.effective_codec(),
+            rate: self.effective_rate()?,
+            threads: self.threads,
+        };
+        // High-quality intermediates so the extra encode generation before the
+        // warp does not visibly degrade the grade.
+        let inter_crf = match enc.rate {
+            Some(RateControl::Crf(crf)) => crf.min(16),
+            _ => 16,
+        };
+        let inter_rate = Some(RateControl::Crf(inter_crf)).filter(|rate| rate.suits(enc.codec));
 
-        let mut segments = Vec::with_capacity(self.inputs.len());
-        for (i, clip) in self.inputs.iter().enumerate() {
+        let tmp = private_temp_dir("speedy-stab-", &std::env::temp_dir())?;
+
+        // Stitched segments get a common size and frame rate, so the
+        // stream-copy concat sees matching frames and time bases.
+        let stitch = (infos.len() > 1).then(|| {
+            (
+                common_dimensions(infos, self.auto_rotate),
+                probe_video_fps(&self.inputs[0], infos[0].fps),
+            )
+        });
+        let mut segments = Vec::with_capacity(infos.len());
+        for (i, (clip, info)) in self.inputs.iter().zip(infos).enumerate() {
             log::info!(
-                "Segment {n}/{total}: grade + stabilize",
+                "Clip {n}/{total}: grade + stabilize (two-pass vidstab, smoothing={smoothing})",
                 n = i + 1,
-                total = self.inputs.len()
+                total = infos.len(),
+                smoothing = params.smoothing
             );
-            let mut clip_info = infos[i].clone();
-            clip_info.has_audio = false;
-            let graded = tmp.join(format!("graded_{i}.mkv"));
+            // Matroska intermediates accept every codec speedy supports (incl.
+            // ProRes/VP9/AV1), unlike an `.mp4` intermediate.
+            let graded = tmp.path().join(format!("graded_{i}.mkv"));
             let mut cmd = FFmpegCommand::new(absolutize(clip), &graded)
-                .video_codec(self.effective_codec())
-                .quality(inter_q)
+                .video_codec(enc.codec)
+                .rate_control(inter_rate)
                 .video_only()
-                .overwrite()
-                .scale_pad(width, height, &common_fps);
+                .overwrite();
+            if let Some(((width, height), fps)) = &stitch {
+                cmd = cmd.scale_pad(*width, *height, fps);
+            }
             if let Some(threads) = self.threads {
                 cmd = cmd.threads(threads);
             }
-            self.apply_grade(cmd, &clip_info, target_fps)
+            self.apply_grade(cmd, info, target_fps.as_deref(), profile_lut)
                 .execute(|_, _| {})?;
-            let trf = tmp.join(format!("t_{i}.trf"));
-            stabilize::detect(&graded, &trf, params, RETRY_ATTEMPTS)?;
-            let stab = tmp.join(format!("stab_{i}.mkv"));
-            stabilize::transform(&graded, &stab, &trf, &enc, params, RETRY_ATTEMPTS)?;
-            segments.push(stab);
+            let trf = tmp.path().join(format!("t_{i}.trf"));
+            stabilize::detect(&graded, &trf, &params, RETRY_ATTEMPTS)?;
+            let stabilized = match stitch {
+                Some(_) => tmp.path().join(format!("stab_{i}.mkv")),
+                None => output.to_path_buf(),
+            };
+            stabilize::transform(&graded, &stabilized, &trf, &enc, &params, RETRY_ATTEMPTS)?;
+            segments.push(stabilized);
         }
-        stabilize::concat(&segments, &self.output_path)
+        if stitch.is_some() {
+            stabilize::concat(&segments, output)?;
+        }
+        Ok(())
     }
 }
 
@@ -1045,10 +1154,6 @@ impl VideoProcessor {
 /// `vidstab`/encoder crashes can be intermittent, leaving a truncated file; we
 /// retry until the pass validates rather than trusting one exit code.
 const RETRY_ATTEMPTS: u32 = 6;
-
-/// Per-process counter making each stabilization run's temp dir unique, so
-/// concurrent `process()` calls in one process don't clobber each other.
-static STAB_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Probe the first *video* stream's base frame rate (`r_frame_rate`) as an
 /// ffmpeg-ready string (e.g. `"30000/1001"`). Falls back to the formatted
@@ -1075,21 +1180,22 @@ fn probe_target_fps(path: &Path, default: f64) -> String {
 /// rational (`num > 0 && den > 0`); otherwise `None`.
 fn probe_stream_rate(path: &Path, entry: &str) -> Option<String> {
     let show_entries = format!("stream={entry}");
-    let rate = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            show_entries.as_str(),
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(path)
-        .output()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
+    let rate = capture(
+        tool("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                show_entries.as_str(),
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(absolutize(path)),
+    )
+    .ok()
+    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
 
     if let Some((num, den)) = rate.split_once('/')
         && let (Ok(num), Ok(den)) = (num.parse::<f64>(), den.parse::<f64>())
@@ -1121,53 +1227,126 @@ fn fps_string_value(s: &str) -> Option<f64> {
     }
 }
 
-/// Make a path absolute (without requiring it to exist), falling back to the
-/// path as-is. Lets us change ffmpeg's working directory for the LUT/vidstab
-/// path tricks without redirecting relative input/output paths.
-fn absolutize(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Path of the compiled-in LUT `name` under `cache/speedy/luts`, written there
-/// first when missing or different (ffmpeg's `lut3d` reads a file). `None`
-/// when no LUT of that name is compiled in or the file cannot be written.
-fn embedded_lut(name: &str, cache: &Path) -> Option<PathBuf> {
+/// The compiled-in LUT `name`, written to a private temp dir (ffmpeg's `lut3d`
+/// reads a file). `None` when there is no such LUT or it cannot be written.
+fn embedded_lut(name: &str) -> Option<ProfileLut> {
     let (_, content) = EMBEDDED_LUTS.iter().find(|(n, _)| *n == name)?;
-    let dir = cache.join("speedy").join("luts");
-    let path = dir.join(name);
-    if std::fs::read_to_string(&path).is_ok_and(|on_disk| on_disk == *content) {
-        return Some(path);
-    }
-    // Write to a per-process name and rename, so concurrent runs never read a
-    // half-written LUT.
-    let tmp = dir.join(format!("{name}.{pid}.tmp", pid = std::process::id()));
-    let written = std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(&tmp, content))
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    match written {
-        Ok(()) => Some(path),
-        Err(e) => {
-            log::warn!(
-                "Could not write the built-in {name} to {dir}: {e}",
-                dir = dir.display()
-            );
-            None
+    let write = || -> Result<ProfileLut> {
+        let dir = private_temp_dir("speedy-lut-", &std::env::temp_dir())?;
+        let path = dir.path().join(name);
+        std::fs::write(&path, content)?;
+        Ok(ProfileLut {
+            path,
+            _temp: Some(dir),
+        })
+    };
+    write()
+        .inspect_err(|e| log::warn!("Could not write out the built-in {name}: {e:#}"))
+        .ok()
+}
+
+/// Freshly created with a random name, so no other user can plant links in it,
+/// and closed to them. Removed on drop.
+fn private_temp_dir(prefix: &str, parent: &Path) -> Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir_in(parent).with_context(|| {
+        format!(
+            "Failed to create a temp dir in {parent}",
+            parent = parent.display()
+        )
+    })
+}
+
+/// Let the same accounts use `new` as the file `old_path` that it is about to
+/// replace, or only its owner if that is not possible: never more accounts.
+/// `new` still has to be out of reach of others.
+fn copy_access(old_path: &Path, old: &Metadata, new: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        // Some mounts show every file with one mode and owner, and refuse this.
+        let set_mode = |mode: u32| {
+            if std::fs::metadata(new)?.mode() & 0o777 == mode {
+                return Ok(());
+            }
+            std::fs::set_permissions(new, PermissionsExt::from_mode(mode))
+        };
+        let output = old_path.display();
+        let ours = std::fs::metadata(new)?;
+        // Only root may give files away.
+        if ours.uid() != old.uid() && chown(new, Some(old.uid()), None).is_err() {
+            log::warn!("{output} belonged to another user; the new one belongs to you");
         }
+        let mode = old.mode() & 0o777;
+        let same_group = ours.gid() == old.gid() || chown(new, None, Some(old.gid())).is_ok();
+        let copied = same_group
+            && set_mode(mode).is_ok()
+            && copy_acl(old_path, new).is_ok()
+            // If it was closed to someone since `old` was read, do not open it.
+            && std::fs::symlink_metadata(old_path)
+                .is_ok_and(|now| (now.mode(), now.gid()) == (old.mode(), old.gid()));
+        if !copied {
+            log::warn!(
+                "Could not give the new {output} the access rights of the old one; only its owner can open it"
+            );
+            remove_acl(new)?;
+            set_mode(mode & 0o700)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = old_path;
+        std::fs::set_permissions(new, old.permissions())
     }
 }
 
-/// The per-user cache directory: `$XDG_CACHE_HOME`, `~/.cache`, or
-/// `%LOCALAPPDATA%`, else the system temp dir.
-fn user_cache_dir() -> PathBuf {
-    let var = |key| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    var("XDG_CACHE_HOME")
-        .or_else(|| var("HOME").map(|home| home.join(".cache")))
-        .or_else(|| var("LOCALAPPDATA"))
-        .unwrap_or_else(std::env::temp_dir)
+/// The access control list of a file, where Linux keeps it.
+#[cfg(target_os = "linux")]
+const ACL: &str = "system.posix_acl_access";
+
+/// Give `new` the access control list of `old`, or none if that has none: it may
+/// have got one from the defaults of its directory.
+#[cfg(target_os = "linux")]
+fn copy_acl(old: &Path, new: &Path) -> std::io::Result<()> {
+    use rustix::{fs, io::Errno};
+    // The most that Linux allows.
+    let mut acl = vec![0; 65536];
+    match fs::getxattr(old, ACL, &mut acl[..]) {
+        Ok(length) => Ok(fs::setxattr(
+            new,
+            ACL,
+            &acl[..length],
+            fs::XattrFlags::empty(),
+        )?),
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => remove_acl(new),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_acl(path: &Path) -> std::io::Result<()> {
+    use rustix::{fs, io::Errno};
+    // Look first: a mount may refuse any change, even one that changes nothing.
+    match fs::getxattr_query(path, ACL) {
+        Ok(_) => Ok(fs::removexattr(path, ACL)?),
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Not implemented for the lists of other systems.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn copy_acl(_old: &Path, _new: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn remove_acl(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Validate a speed multiplier. `1.0` (no-op) is fine; otherwise it must be
@@ -1177,6 +1356,28 @@ fn validate_speed(multiplier: f64) -> Result<()> {
     if multiplier != 1.0 && (!multiplier.is_finite() || multiplier <= 0.0) {
         anyhow::bail!("Invalid speed {multiplier}; must be a positive, finite number");
     }
+    Ok(())
+}
+
+/// Check a `--selective-color` spec: comma-separated `range=c:m:y:k` entries,
+/// each value from -1 to 1.
+fn validate_selective_color(spec: &str) -> Result<()> {
+    const RANGES: [&str; 9] = [
+        "reds", "yellows", "greens", "cyans", "blues", "magentas", "whites", "neutrals", "blacks",
+    ];
+    let valid = spec.split(',').all(|entry| {
+        entry.split_once('=').is_some_and(|(range, values)| {
+            let in_bounds = |v: &str| v.parse().is_ok_and(|v: f32| (-1.0..=1.0).contains(&v));
+            RANGES.contains(&range)
+                && values.split(':').count() == 4
+                && values.split(':').all(in_bounds)
+        })
+    });
+    ensure!(
+        valid,
+        "Invalid --selective-color {spec:?}; expected e.g. \"reds=0.1:0:-0.1:0,blues=-0.1:0:0.1:0\" (cyan:magenta:yellow:black, -1 to 1) with ranges {ranges}",
+        ranges = RANGES.join(", ")
+    );
     Ok(())
 }
 
@@ -1214,10 +1415,86 @@ fn target_dimensions(info: &crate::VideoInfo, auto_rotate: bool) -> (u32, u32) {
     }
 }
 
+/// The frame stitched clips are fitted to: the smallest width and height across
+/// them, so nothing is upscaled.
+fn common_dimensions(infos: &[VideoInfo], auto_rotate: bool) -> (u32, u32) {
+    infos
+        .iter()
+        .map(|i| target_dimensions(i, auto_rotate))
+        .fold((u32::MAX, u32::MAX), |(aw, ah), (w, h)| {
+            (aw.min(w), ah.min(h))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::VideoInfo;
+
+    /// One entry more than the mode can say: user 1 may not read the file, which
+    /// all others may.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replacement_opens_to_nobody_new() -> Result<()> {
+        use rustix::{fs, io::Errno};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, rights, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 0, 1),
+            (0x04, 4, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(rights.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let read = |path: &Path| {
+            let mut found = vec![0; 256];
+            let length = fs::getxattr(path, ACL, &mut found[..])?;
+            found.truncate(length);
+            Ok::<_, Errno>(found)
+        };
+        std::fs::write(&old, "")?;
+        std::fs::write(&new, "")?;
+        if let Err(Errno::OPNOTSUPP) = fs::setxattr(&old, ACL, &acl, fs::XattrFlags::empty()) {
+            eprintln!("skipped: no access lists on this file system");
+            return Ok(());
+        }
+        copy_access(&old, &old.metadata()?, &new)?;
+        assert_eq!(read(&new)?, acl);
+        assert_eq!(new.metadata()?.permissions().mode() & 0o777, 0o644);
+
+        // Closed since `stale` was read: only the owner may open the new one.
+        std::fs::remove_file(&new)?;
+        std::fs::write(&new, "")?;
+        let stale = old.metadata()?;
+        let mut closed = acl.clone();
+        for rights in [22, 30, 38] {
+            closed[rights] = 0;
+        }
+        closed[14] = 4;
+        fs::setxattr(&old, ACL, &closed, fs::XattrFlags::empty())?;
+        copy_access(&old, &stale, &new)?;
+        assert_eq!(read(&new), Err(Errno::NODATA));
+        assert_eq!(new.metadata()?.permissions().mode() & 0o777, 0o600);
+        // The same without a list.
+        fs::removexattr(&old, ACL)?;
+        std::fs::set_permissions(&old, PermissionsExt::from_mode(0o600))?;
+        copy_access(&old, &stale, &new)?;
+        assert_eq!(new.metadata()?.permissions().mode() & 0o777, 0o600);
+
+        // One that the new file got from its directory goes.
+        fs::setxattr(&new, ACL, &acl, fs::XattrFlags::empty())?;
+        std::fs::set_permissions(&old, PermissionsExt::from_mode(0o640))?;
+        copy_access(&old, &old.metadata()?, &new)?;
+        assert_eq!(read(&new), Err(Errno::NODATA));
+        assert_eq!(new.metadata()?.permissions().mode() & 0o777, 0o640);
+        Ok(())
+    }
 
     fn info(width: u32, height: u32, rotation: i32) -> VideoInfo {
         VideoInfo {
@@ -1254,24 +1531,7 @@ mod tests {
         }
         let processor =
             VideoProcessor::new("in.mp4", "out.mp4").input_color(crate::InputColor::SLog);
-        assert_eq!(processor.get_profile_lut(), None);
-    }
-
-    #[test]
-    fn embedded_lut_is_written_once_and_repaired() -> Result<()> {
-        let cache =
-            std::env::temp_dir().join(format!("speedy-lut-test-{pid}", pid = std::process::id()));
-        let (name, content) = EMBEDDED_LUTS[1];
-        let path = embedded_lut(name, &cache).context("embedded LUT not written")?;
-        assert_eq!(path, cache.join("speedy/luts/dji_dlogm_to_rec709.cube"));
-        assert_eq!(std::fs::read_to_string(&path)?, content);
-        // A stale or tampered copy is replaced, not trusted.
-        std::fs::write(&path, "LUT_3D_SIZE 2\n")?;
-        embedded_lut(name, &cache).context("embedded LUT not rewritten")?;
-        assert_eq!(std::fs::read_to_string(&path)?, content);
-        assert_eq!(embedded_lut("sony_slog_to_rec709.cube", &cache), None);
-        std::fs::remove_dir_all(&cache)?;
-        Ok(())
+        assert!(processor.get_profile_lut().is_none());
     }
 
     #[test]
@@ -1341,6 +1601,7 @@ mod tests {
             .apply_grade(
                 crate::FFmpegCommand::new("in.mp4", "out.mp4"),
                 &info(3840, 2160, 0),
+                None,
                 None,
             )
             .build();

@@ -1,9 +1,14 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::{flag, low_level};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use speedy_core::{
     InputColor, LutSpace, OutputColor, Preset, VideoProcessor, check_ffmpeg, ensure_ocio_filter,
+    interrupt_flag, is_output_temp,
 };
 
 /// Appended to HDR errors when HDR was only reached through the D-Log default,
@@ -91,12 +96,13 @@ struct Args {
     #[arg(long, default_value = "h264")]
     codec: String,
 
-    /// Video bitrate in Mbps
+    /// Average video bitrate in Mbps, instead of a constant --quality
     #[arg(short, long)]
     bitrate: Option<u32>,
 
-    /// Output video quality (0-51, lower is better; HDR output defaults to 18)
-    #[arg(short, long, default_value = "23")]
+    /// Constant output quality (CRF 0-51, lower is better; HDR output defaults
+    /// to 18). Cannot be combined with --bitrate; ProRes takes neither
+    #[arg(short, long, default_value = "23", conflicts_with = "bitrate")]
     quality: u8,
 
     /// Enable hardware acceleration if available
@@ -156,8 +162,9 @@ struct Args {
     #[arg(long)]
     color_balance: Option<String>,
 
-    /// Selective color adjustment for specific color ranges
-    /// Format: "reds=0.1:0:-0.1:0,blues=-0.1:0:0.1:0"
+    /// Selective color adjustment for specific color ranges, as
+    /// range=cyan:magenta:yellow:black (-1 to 1)
+    /// Example: "reds=0.1:0:-0.1:0,blues=-0.1:0:0.1:0"
     #[arg(long)]
     selective_color: Option<String>,
 
@@ -175,6 +182,29 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    let caught = Arc::new(AtomicUsize::new(0));
+    for signal in [SIGINT, SIGTERM] {
+        // The first signal lets the run clean up; another one ends it at once.
+        flag::register_conditional_default(signal, interrupt_flag())?;
+        flag::register(signal, interrupt_flag())?;
+        flag::register_usize(signal, caught.clone(), signal as usize)?;
+    }
+
+    let result = run();
+
+    // End as the signal would have ended us, so that a shell loop around speedy
+    // stops too.
+    let signal = caught.load(Ordering::SeqCst);
+    if signal != 0 {
+        if let Err(e) = &result {
+            eprintln!("Error: {e:?}");
+        }
+        low_level::emulate_default_handler(signal as i32)?;
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches)?;
 
@@ -207,7 +237,8 @@ fn main() -> Result<()> {
             eprintln!();
             eprintln!("Installation instructions:");
             eprintln!("  Ubuntu/Debian: sudo apt install ffmpeg");
-            eprintln!("  macOS:         brew install ffmpeg");
+            eprintln!("  macOS:         brew install ffmpeg-full");
+            eprintln!("                 export PATH=\"$(brew --prefix ffmpeg-full)/bin:$PATH\"");
             eprintln!("  Windows:       Download from https://ffmpeg.org/download.html");
             eprintln!();
             eprintln!("Details: {}", e);
@@ -435,15 +466,25 @@ fn with_rec709_hint(error: anyhow::Error, hdr_defaulted: bool) -> anyhow::Error 
 }
 
 /// Expand the given paths into an ordered list of input files. Directories are
-/// replaced by their video files sorted by name; regular paths are kept as-is.
+/// replaced by their video files sorted by name, without the unfinished outputs
+/// of killed runs; regular paths are kept as-is.
 fn resolve_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in paths {
         if path.is_dir() {
+            // The real name: it may be given as `.` or through a link.
+            let real = path
+                .canonicalize()
+                .with_context(|| format!("Failed to resolve directory: {}", path.display()))?;
+            ensure!(
+                !is_output_temp(&real),
+                "Input {path} is the temporary directory of an unfinished run; name the video in it to use it anyway",
+                path = path.display()
+            );
             let mut dir_files: Vec<PathBuf> = std::fs::read_dir(path)
                 .with_context(|| format!("Failed to read directory: {}", path.display()))?
                 .filter_map(|entry| entry.ok().map(|e| e.path()))
-                .filter(|p| is_video_file(p))
+                .filter(|p| is_video_file(p) && !is_output_temp(p))
                 .collect();
             dir_files.sort();
             if dir_files.is_empty() {
@@ -843,8 +884,6 @@ mod tests {
                     "yuv420p",
                     "-crf",
                     "18",
-                    "-b:v",
-                    "16M",
                 ],
                 &TAIL_MP4,
             ),
@@ -905,8 +944,6 @@ mod tests {
             "yuv420p10le",
             "-flags",
             "+cgop",
-            "-crf",
-            "18",
             "-b:v",
             "8M",
             "-threads",
@@ -916,8 +953,6 @@ mod tests {
             &[
                 "--codec",
                 "h265",
-                "--quality",
-                "18",
                 "--scale",
                 "1280:-1",
                 "--denoise",
@@ -966,8 +1001,6 @@ mod tests {
                 "prores_ks",
                 "-pix_fmt",
                 "yuv422p10le",
-                "-crf",
-                "23",
                 "-map_metadata",
                 "0",
                 "-movflags",
@@ -993,7 +1026,7 @@ mod tests {
                     "-i",
                     "/clips/a.mp4",
                     "-filter_complex",
-                    "[0:v]lut3d=file='sony_slog_to_rec709.cube',colorbalance=rs=0.10:gs=-0.10:bs=0.00:rm=0.00:gm=0.00:bm=0.00:rh=-0.10:gh=0.00:bh=0.10,selectivecolor=reds=0.1:0:-0.1:0,format=yuv420p[v]",
+                    "[0:v]lut3d=file='sony_slog_to_rec709.cube',colorbalance=rs=0.10:gs=-0.10:bs=0.00:rm=0.00:gm=0.00:bm=0.00:rh=-0.10:gh=0.00:bh=0.10,selectivecolor=reds='0.1 0 -0.1 0',format=yuv420p[v]",
                     "-map",
                     "[v]",
                     "-map",
@@ -1009,6 +1042,104 @@ mod tests {
             ),
             true,
         )
+    }
+
+    #[test]
+    fn one_rate_control_the_requested_one() -> Result<()> {
+        // Flags, then the only rate option in the command.
+        for (flags, expected) in [
+            (&[][..], Some(("-crf", "23"))),
+            (&["--quality", "20"], Some(("-crf", "20"))),
+            (&["--bitrate", "40"], Some(("-b:v", "40M"))),
+            (&["--preset", "youtube"], Some(("-crf", "18"))),
+            (&["--preset", "instagram"], Some(("-crf", "20"))),
+            (&["--preset", "tiktok"], Some(("-crf", "23"))),
+            // An explicit flag beats the preset, whichever mode that uses.
+            (
+                &["--preset", "youtube", "--quality", "30"],
+                Some(("-crf", "30")),
+            ),
+            (
+                &["--preset", "youtube", "--bitrate", "8"],
+                Some(("-b:v", "8M")),
+            ),
+            (
+                &["--preset", "gopro", "--bitrate", "8"],
+                Some(("-b:v", "8M")),
+            ),
+            (
+                &["--codec", "libsvtav1", "--quality", "30"],
+                Some(("-crf", "30")),
+            ),
+            (
+                &["--codec", "h264_nvenc", "--bitrate", "8"],
+                Some(("-b:v", "8M")),
+            ),
+            // A default the encoder would ignore is left out.
+            (&["--codec", "h264_nvenc"], None),
+            (&["--codec", "copy"], None),
+            (&["--preset", "cinema4k"], None),
+        ] {
+            let (args, _) = plan(&with(&SINGLE, flags))?;
+            let rates: Vec<_> = ["-crf", "-b:v"]
+                .into_iter()
+                .filter_map(|flag| Some((flag, value_after(&args, flag)?)))
+                .collect();
+            assert_eq!(rates, Vec::from_iter(expected), "{flags:?}");
+        }
+        for (flags, message) in [
+            (
+                &["--quality", "20", "--bitrate", "8"][..],
+                "cannot be used with",
+            ),
+            (
+                &["--codec", "copy", "--bitrate", "8"],
+                "--bitrate has no effect",
+            ),
+            (
+                &["--codec", "prores", "--bitrate", "8"],
+                "--bitrate has no effect",
+            ),
+            (
+                &["--codec", "prores", "--quality", "8"],
+                "--quality is not supported",
+            ),
+            (
+                &["--codec", "h264_nvenc", "--quality", "8"],
+                "--quality is not supported",
+            ),
+            (&["--bitrate", "0"], "--bitrate must be at least 1"),
+        ] {
+            let error = error_of(&with(&SINGLE, flags));
+            assert!(error.contains(message), "{flags:?}: {error}");
+        }
+        // Library callers do not go through the command line parser.
+        let both = VideoProcessor::new("in.mp4", "out.mp4")
+            .quality(20)
+            .bitrate(8);
+        assert!(both.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bitrate_is_refused_for_every_prores_encoder() {
+        for codec in ["prores", "prores_aw", "prores_ks"] {
+            let error = error_of(&with(&SINGLE, &["--codec", codec, "--bitrate", "8"]));
+            assert!(error.contains("--bitrate has no effect"), "{error}");
+            let error = error_of(&with(&SINGLE, &["--codec", codec, "--quality", "8"]));
+            assert!(error.contains("--quality is not supported"), "{error}");
+        }
+    }
+
+    #[test]
+    fn quality_zero_is_refused_for_svt_av1_only() -> Result<()> {
+        let error = error_of(&with(&SINGLE, &["--codec", "libsvtav1", "--quality", "0"]));
+        assert!(error.contains("--quality must be at least 1"), "{error}");
+        for (codec, quality) in [("libsvtav1", "1"), ("libaom-av1", "0"), ("libx264", "0")] {
+            let (args, _) = plan(&with(&SINGLE, &["--codec", codec, "--quality", quality]))?;
+            assert_eq!(value_after(&args, "-crf"), Some(quality), "{codec}");
+        }
+        Ok(())
     }
 
     // ---- Output colour default.
@@ -1078,14 +1209,14 @@ mod tests {
         formats
     }
 
-    fn assert_hdr_encode(args: &[String], crf: &str) {
+    fn assert_hdr_encode<'a>(args: &[String], crf: impl Into<Option<&'a str>>) {
         assert_eq!(value_after(args, "-c:v"), Some("libx265"), "{args:?}");
         assert_eq!(
             value_after(args, "-pix_fmt"),
             Some("yuv420p10le"),
             "{args:?}"
         );
-        assert_eq!(value_after(args, "-crf"), Some(crf), "{args:?}");
+        assert_eq!(value_after(args, "-crf"), crf.into(), "{args:?}");
         assert_eq!(value_after(args, "-color_primaries"), Some("bt2020"));
         assert_eq!(value_after(args, "-color_trc"), Some("arib-std-b67"));
         assert_eq!(value_after(args, "-colorspace"), Some("bt2020nc"));
@@ -1181,7 +1312,7 @@ mod tests {
             let (args, _) = plan(&with(&SINGLE, &extra))?;
             assert_hdr_encode(&args, "14");
             assert_eq!(
-                args.contains(&"-noautorotate".to_string()),
+                args.iter().any(|a| a == "-noautorotate"),
                 !rotate.is_empty()
             );
             let graph = value_after(&args, "-filter_complex").context("no graph")?;
@@ -1417,7 +1548,7 @@ mod tests {
                 ],
             ),
         ))?;
-        assert_hdr_encode(&args, "18");
+        assert_hdr_encode(&args, None);
         assert_eq!(value_after(&args, "-b:v"), Some("40M"));
         assert_eq!(value_after(&args, "-threads"), Some("8"));
         Ok(())
@@ -1444,6 +1575,22 @@ mod tests {
                 lut_space.contains("--lut-space only applies to HDR output"),
                 "{lut_space}"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_selective_color_is_rejected() {
+        for spec in [
+            "",
+            "reds",
+            "pinks=0:0:0:0",
+            "reds=0:0:0",
+            "reds=0:0:0:2",
+            "reds=0:0:0:nan",
+            "reds=0:0:0:0,hflip",
+        ] {
+            let error = error_of(&with(&SINGLE, &["--selective-color", spec]));
+            assert!(error.contains("--selective-color"), "{spec:?}: {error}");
         }
     }
 

@@ -16,7 +16,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
-use std::process::Command;
+
+use crate::ffmpeg_wrapper::tool;
 
 /// Built-in ACES 2.0 studio config shipped inside OpenColorIO 2.5. Pinned so
 /// the same speedy + ffmpeg build always renders the same picture.
@@ -377,7 +378,7 @@ pub(crate) fn hdr_filters(
 /// cannot work without. speedy shells out to whatever ffmpeg is installed, and
 /// stock builds do not enable OpenColorIO.
 pub fn ensure_ocio_filter() -> Result<()> {
-    let output = Command::new("ffmpeg")
+    let output = tool("ffmpeg")
         .args(["-hide_banner", "-filters"])
         .output()
         .context("Failed to run ffmpeg to list its filters")?;
@@ -402,6 +403,7 @@ fn check_filter_listing(listing: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     const BT709_TV: SourceYuv = SourceYuv {
         matrix: "709",

@@ -106,7 +106,7 @@
           
           meta = with pkgs.lib; {
             description = "Video processing tool for speed adjustment, LUT application, and color enhancement";
-            homepage = "https://github.com/yourusername/speedy";
+            homepage = "https://github.com/douglaz/speedy";
             license = licenses.mit;
             maintainers = [ ];
           };

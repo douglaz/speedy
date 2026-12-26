@@ -13,14 +13,13 @@ default = []
 [dependencies]
 # Error handling
 anyhow = { workspace = true }
-thiserror = { workspace = true }
 
 # Logging
 log = { workspace = true }
 
-# Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
+# Files
+tempfile = { workspace = true }
+same-file = { workspace = true }
 
 # Text processing
 regex = { workspace = true }
@@ -32,3 +31,11 @@ indicatif = { workspace = true }
 
 # CLI support (for ColorProfile ValueEnum)
 clap = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Open flags
+libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Access control lists
+rustix = { workspace = true }

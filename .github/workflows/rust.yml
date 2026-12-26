@@ -12,10 +12,17 @@ env:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its running checks. Branch pushes get a
+# group of their own (the run id), so they are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     name: Check
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +60,7 @@ jobs:
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     needs: check
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,8 +93,10 @@ jobs:
       
       - name: Verify static linking
         run: |
-          file ./result/bin/speedy
-          ldd ./result/bin/speedy 2>&1 | grep -q "not a dynamic executable" && echo "✓ Static binary confirmed" || echo "✗ Not a static binary"
+          BIN=./result/bin/speedy
+          file "$BIN"
+          # Not `ldd`: it reports the static-pie binary as "statically linked".
+          file "$BIN" | grep -Eq 'static-pie linked|statically linked'
       
       - name: Test CLI help
         run: ./result/bin/speedy --help
@@ -97,6 +107,7 @@ jobs:
   test-cross-platform:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     needs: check
     strategy:
       matrix:
@@ -114,7 +125,11 @@ jobs:
       
       - name: Install FFmpeg (macOS)
         if: matrix.os == 'macos-latest'
-        run: brew install ffmpeg
+        run: |
+          # The plain formula has no libvidstab, which --stabilize needs. This
+          # one is not linked into the PATH.
+          brew install ffmpeg-full
+          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
       
       - name: Install FFmpeg (Windows)
         if: matrix.os == 'windows-latest'
@@ -150,6 +165,7 @@ jobs:
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

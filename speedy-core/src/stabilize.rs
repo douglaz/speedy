@@ -20,10 +20,11 @@
 
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use crate::FFmpegCommand;
-use crate::ffmpeg_wrapper::is_mp4_family;
+use crate::ffmpeg_wrapper::{
+    absolutize, capture, ensure_not_interrupted, is_mp4_family, run, tool,
+};
+use crate::{FFmpegCommand, RateControl};
 
 /// Tunables for the two `vidstab` passes.
 #[derive(Debug, Clone, Copy)]
@@ -47,12 +48,11 @@ impl Default for VidstabParams {
 }
 
 /// Encoder settings for the stabilized output, mirrored from the requested
-/// final encode so `--bitrate`/`--threads` are honored.
+/// final encode so `--quality`/`--bitrate`/`--threads` are honored.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodeOpts<'a> {
     pub codec: &'a str,
-    pub quality: u8,
-    pub bitrate: Option<u32>,
+    pub rate: Option<RateControl>,
     pub threads: Option<usize>,
 }
 
@@ -74,27 +74,30 @@ fn work_dir(path: &Path) -> Option<&Path> {
 }
 
 /// Count the video frames in a file by counting demuxed packets, or `None` when
-/// the file is missing/unreadable (e.g. a truncated file from a crashed encode).
+/// the file is missing/unreadable (e.g. a truncated file from a crashed encode)
+/// or [`interrupt_flag`](crate::interrupt_flag) is set: this reads the whole
+/// file, which takes a while for a long one.
 ///
 /// Counting packets (one per coded frame for the codecs used here) is
 /// container-agnostic and fast — unlike `nb_frames`, which Matroska does not
 /// populate (our stabilization intermediates are `.mkv`).
 pub fn frame_count(path: &Path) -> Option<u64> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-count_packets",
-            "-show_entries",
-            "stream=nb_read_packets",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
+    let output = capture(
+        tool("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_packets",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path),
+    )
+    .ok()?;
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
@@ -106,31 +109,35 @@ pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -
     // Reference the .trf by filename and run from its directory, so an absolute
     // path with colons/backslashes (e.g. a Windows temp dir) never reaches the
     // filtergraph parser (which mis-parses such paths even when escaped/quoted).
+    //
+    // `normalize` puts out packed RGB. In that, vid.stab up to 1.1.2 finds no
+    // motion, or fails an assertion, as in Ubuntu's build. Luma is all it reads.
     let vf = format!(
-        "normalize=smoothing=0,vidstabdetect=shakiness={shakiness}:accuracy={accuracy}:result={name}",
+        "normalize=smoothing=0,format=yuv444p,vidstabdetect=shakiness={shakiness}:accuracy={accuracy}:result={name}",
         shakiness = params.shakiness,
         accuracy = params.accuracy,
         name = file_name_str(trf),
     );
     // Absolutize input now: ffmpeg runs from the .trf directory below, so a
     // relative input would otherwise resolve against that, not the caller's cwd.
-    let input_abs = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+    let input_abs = absolutize(input);
     for attempt in 1..=attempts {
         if let Err(e) = std::fs::remove_file(trf)
             && trf.exists()
         {
             log::debug!("could not remove stale trf {trf}: {e}", trf = trf.display());
         }
-        let mut command = Command::new("ffmpeg");
+        let mut command = tool("ffmpeg");
         if let Some(dir) = work_dir(trf) {
             command.current_dir(dir);
         }
-        let status = command
+        command
             .args(["-y", "-hide_banner", "-loglevel", "error"])
             .arg("-i")
             .arg(&input_abs)
-            .args(["-vf", &vf, "-f", "null", "-"])
-            .status();
+            .args(["-vf", &vf, "-f", "null", "-"]);
+        let status = run(&mut command);
+        ensure_not_interrupted()?;
         let wrote = trf.metadata().map(|m| m.len() > 0).unwrap_or(false);
         if matches!(&status, Ok(s) if s.success()) && wrote {
             return Ok(());
@@ -160,38 +167,40 @@ pub fn transform(
 ) -> Result<()> {
     // Absolutize input/output now: ffmpeg runs from the .trf directory below,
     // so relative paths would otherwise resolve against that, not the cwd.
-    let input_abs = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+    let input_abs = absolutize(input);
     let want = frame_count(&input_abs);
     // optzoom=1 crops just enough to hide the stabilization borders; the unsharp
     // counters the softening introduced by the warp interpolation. The trailing
     // format is added by FFmpegCommand for encoder compatibility. The .trf is
     // referenced by filename (with current_dir) to dodge filtergraph path
     // escaping; the output is absolutized so current_dir doesn't redirect it.
+    //
+    // `copy` gives the filter frames of its own. The decoder still uses some of
+    // those it hands out, and when the filter gets both kinds, vid.stab writes
+    // over the wrong ones: single frames jump, differently in every run.
     let vf = format!(
-        "vidstabtransform=input={name}:smoothing={smoothing}:optzoom=1:interpol=bicubic,\
+        "copy,vidstabtransform=input={name}:smoothing={smoothing}:optzoom=1:interpol=bicubic,\
          unsharp=5:5:0.6:3:3:0.3",
         name = file_name_str(trf),
         smoothing = params.smoothing,
     );
-    let output_abs = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
+    let output_abs = absolutize(output);
     for attempt in 1..=attempts {
         let mut cmd = FFmpegCommand::new(&input_abs, &output_abs)
             .video_filter(&vf)
             .video_codec(enc.codec)
-            .quality(enc.quality)
+            .rate_control(enc.rate)
             .video_only()
             .overwrite();
         if let Some(dir) = work_dir(trf) {
             cmd = cmd.current_dir(dir);
-        }
-        if let Some(bitrate) = enc.bitrate {
-            cmd = cmd.bitrate(bitrate);
         }
         if let Some(threads) = enc.threads {
             cmd = cmd.threads(threads);
         }
         let ran = cmd.execute(|_, _| {});
         let got = frame_count(&output_abs);
+        ensure_not_interrupted()?;
         if ran.is_ok() && want.is_some() && got == want {
             return Ok(());
         }
@@ -224,24 +233,16 @@ pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
     if segments.iter().any(|s| s.parent() != parent0) {
         bail!("all concat segments must be in the same directory");
     }
-    // A bare filename has parent Some(""); current_dir("") fails with ENOENT, so
-    // fall back to "." (the current directory) like work_dir() does.
-    let dir = parent0
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let dir = work_dir(&segments[0]).unwrap_or(Path::new("."));
     let list = dir.join("concat-list.txt");
     let mut body = String::new();
     for seg in segments {
-        let name = seg
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| seg.to_string_lossy().into_owned());
-        body.push_str(&format!("file '{name}'\n"));
+        body.push_str(&format!("file '{name}'\n", name = file_name_str(seg)));
     }
     std::fs::write(&list, &body)?;
 
-    let output_abs = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
-    let mut cmd = Command::new("ffmpeg");
+    let output_abs = absolutize(output);
+    let mut cmd = tool("ffmpeg");
     cmd.current_dir(dir).args([
         "-y",
         "-hide_banner",
@@ -260,7 +261,7 @@ pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
     if is_mp4_family(&output_abs) {
         cmd.args(["-movflags", "+faststart"]);
     }
-    let status = cmd.arg(&output_abs).status();
+    let status = run(cmd.arg(&output_abs));
     if let Err(e) = std::fs::remove_file(&list) {
         log::debug!(
             "could not remove concat list {list}: {e}",

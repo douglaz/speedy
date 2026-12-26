@@ -1,0 +1,6 @@
+name = "SpeedyFormal"
+version = "0.1.0"
+defaultTargets = ["SpeedyFormal"]
+
+[[lean_lib]]
+name = "SpeedyFormal"

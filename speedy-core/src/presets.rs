@@ -1,4 +1,4 @@
-use crate::{InputColor, VideoProcessor};
+use crate::{InputColor, RateControl, VideoProcessor};
 
 /// Preset configurations for common video processing workflows
 pub enum Preset {
@@ -33,7 +33,11 @@ pub enum Preset {
 }
 
 impl Preset {
-    /// Apply preset to a video processor
+    /// Apply preset to a video processor.
+    ///
+    /// Each preset picks one rate control. The platform presets keep the CRF:
+    /// they used to set a bitrate as well (5, 16 and 4 Mbps), which H.264
+    /// ignores next to a CRF.
     pub fn apply(&self, processor: VideoProcessor) -> VideoProcessor {
         // Presets are Rec.709 grades; the processor remembers one was applied
         // so HDR output can refuse it.
@@ -48,7 +52,7 @@ impl Preset {
                     .auto_rotate(true)
                     .stabilize(true)
                     .codec("h265")
-                    .quality(20)
+                    .preset_rate(RateControl::Crf(20))
             }
 
             Preset::DjiStandard => {
@@ -59,7 +63,7 @@ impl Preset {
                     .auto_rotate(true)
                     .stabilize(true)
                     .codec("h265")
-                    .quality(22)
+                    .preset_rate(RateControl::Crf(22))
             }
 
             Preset::GoPro => {
@@ -70,7 +74,7 @@ impl Preset {
                     .stabilize(true)
                     .sharpen(0.5)
                     .codec("h264")
-                    .quality(22)
+                    .preset_rate(RateControl::Crf(22))
             }
 
             Preset::SonySLog => {
@@ -80,7 +84,7 @@ impl Preset {
                     .contrast(1.2)
                     .saturation(1.15)
                     .codec("h265")
-                    .quality(20)
+                    .preset_rate(RateControl::Crf(20))
             }
 
             Preset::CanonCLog => {
@@ -90,15 +94,14 @@ impl Preset {
                     .contrast(1.18)
                     .saturation(1.12)
                     .codec("h265")
-                    .quality(20)
+                    .preset_rate(RateControl::Crf(20))
             }
 
             Preset::Instagram => {
                 // Instagram optimized (1080x1080 square, high quality)
                 processor
                     .codec("h264")
-                    .quality(20)
-                    .bitrate(5)
+                    .preset_rate(RateControl::Crf(20))
                     .contrast(1.1)
                     .saturation(1.2)
                 // Note: Would need to add crop/scale in FFmpegCommand for square aspect
@@ -108,8 +111,7 @@ impl Preset {
                 // YouTube optimized (high quality, good compression)
                 processor
                     .codec("h264")
-                    .quality(18)
-                    .bitrate(16)
+                    .preset_rate(RateControl::Crf(18))
                     .contrast(1.05)
                     .saturation(1.05)
             }
@@ -118,8 +120,7 @@ impl Preset {
                 // TikTok optimized (vertical video, moderate quality)
                 processor
                     .codec("h264")
-                    .quality(23)
-                    .bitrate(4)
+                    .preset_rate(RateControl::Crf(23))
                     .contrast(1.15)
                     .saturation(1.25)
             }
@@ -128,21 +129,24 @@ impl Preset {
                 // Cinema 4K export (very high quality)
                 processor
                     .codec("prores")
-                    .quality(0)
+                    .preset_rate(RateControl::Crf(0))
                     .contrast(1.0)
                     .saturation(1.0)
             }
 
             Preset::FastPreview => {
                 // Fast preview (lower quality, faster processing)
-                processor.codec("h264").quality(28).threads(1)
+                processor
+                    .codec("h264")
+                    .preset_rate(RateControl::Crf(28))
+                    .threads(1)
             }
 
             Preset::Archive => {
                 // High quality archival
                 processor
                     .codec("h265")
-                    .quality(16)
+                    .preset_rate(RateControl::Crf(16))
                     .contrast(1.0)
                     .saturation(1.0)
             }
@@ -154,7 +158,7 @@ impl Preset {
                     .contrast(1.05)
                     .curves("preset=lighter") // Slightly lighter overall
                     .codec("h264")
-                    .quality(20)
+                    .preset_rate(RateControl::Crf(20))
             }
 
             Preset::CinematicTealOrange => {
@@ -165,7 +169,7 @@ impl Preset {
                     .contrast(1.1)
                     .color_balance_str("-0.05:0.05:0.1,0:0:-0.05,0.05:-0.05:-0.1") // Teal shadows, orange highlights
                     .codec("h265")
-                    .quality(19)
+                    .preset_rate(RateControl::Crf(19))
             }
 
             Preset::Portrait => {
@@ -176,7 +180,7 @@ impl Preset {
                     .selective_color("reds=0:-0.05:0.05:0") // Subtle skin tone adjustment
                     .contrast(1.02)
                     .codec("h264")
-                    .quality(20)
+                    .preset_rate(RateControl::Crf(20))
             }
         }
     }

@@ -20,6 +20,8 @@ pub mod video_processor;
 pub use color::{
     ColorPipeline, InputColor, LutSpace, OutputColor, WorkingColor, ensure_ocio_filter,
 };
-pub use ffmpeg_wrapper::{FFmpegCommand, VideoInfo, check_ffmpeg, get_video_info};
+pub use ffmpeg_wrapper::{
+    FFmpegCommand, RateControl, VideoInfo, check_ffmpeg, get_video_info, interrupt_flag,
+};
 pub use presets::Preset;
-pub use video_processor::{ProbedInputs, VideoProcessor};
+pub use video_processor::{ProbedInputs, VideoProcessor, is_output_temp};
