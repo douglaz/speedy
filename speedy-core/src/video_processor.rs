@@ -7,8 +7,8 @@ use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{
-    StitchAudio, absolutize, add_sound, capture, ensure_not_interrupted, first_picture,
-    first_sound, tool, video_span_from_packets,
+    FIRST_PICTURE, StitchAudio, absolutize, add_sound, capture, ensure_not_interrupted,
+    first_picture, first_sound, tool, video_span_from_packets,
 };
 use crate::stabilize::{self, VidstabParams};
 use crate::{
@@ -725,7 +725,7 @@ impl VideoProcessor {
                     duration
                 }
             };
-            let picture = start_of_picture(path)?;
+            let picture = start_of_picture(path, FIRST_PICTURE)?;
             // The picture is shorter by what cannot be decoded, with sound or without.
             let lost = picture - info.video_start.unwrap_or(picture);
             info.video_duration = Some(duration - lost.max(0.0));
@@ -1183,6 +1183,7 @@ impl VideoProcessor {
             )
         });
         let mut segments = Vec::with_capacity(infos.len());
+        let mut stream = FIRST_PICTURE;
         for (i, clip) in self.inputs.iter().enumerate() {
             log::info!(
                 "Clip {n}/{total}: grade + stabilize (two-pass vidstab, smoothing={smoothing})",
@@ -1204,8 +1205,11 @@ impl VideoProcessor {
             if let Some(threads) = self.threads {
                 cmd = cmd.threads(threads);
             }
-            self.apply_grade(cmd, false, target_fps.as_deref(), profile_lut)
-                .execute(|_, _| {})?;
+            let cmd = self.apply_grade(cmd, false, target_fps.as_deref(), profile_lut);
+            if stitch.is_none() {
+                stream = cmd.picture_stream();
+            }
+            cmd.execute(|_, _| {})?;
             let trf = tmp.path().join(format!("t_{i}.trf"));
             stabilize::detect(&graded, &trf, &params, RETRY_ATTEMPTS)?;
             let stabilized = match stitch {
@@ -1219,7 +1223,7 @@ impl VideoProcessor {
             stabilize::concat(&segments, output)?;
         }
         if infos.iter().any(|clip| clip.has_audio)
-            && let Err(e) = self.add_stabilized_sound(infos.to_vec(), &segments, output)
+            && let Err(e) = self.add_stabilized_sound(infos.to_vec(), stream, &segments, output)
         {
             ensure_not_interrupted()?;
             log::warn!("Adding the sound failed; the video will be silent: {e:#}");
@@ -1228,10 +1232,12 @@ impl VideoProcessor {
     }
 
     /// Replace the finished `picture` with one that has the sound of the clips.
-    /// `segments` are the parts it was made of, one for each clip.
+    /// `segments` are the parts it was made of, one for each clip, from the
+    /// pictures that `stream` chooses.
     fn add_stabilized_sound(
         &self,
         mut infos: Vec<VideoInfo>,
+        stream: &[&str],
         segments: &[PathBuf],
         picture: &Path,
     ) -> Result<()> {
@@ -1245,7 +1251,7 @@ impl VideoProcessor {
         let mut clips = Vec::with_capacity(infos.len());
         for ((path, info), segment) in self.inputs.iter().zip(&mut infos).zip(segments) {
             if info.has_audio {
-                info.video_start = Some(start_of_picture(path)?);
+                info.video_start = Some(start_of_picture(path, stream)?);
             }
             // As long as the join made it, so that no rounding adds up.
             let duration = get_video_info(segment)?.duration * self.speed_multiplier;
@@ -1267,7 +1273,7 @@ impl VideoProcessor {
         // where that is.
         let delay = match get_video_info(picture)?.video_start {
             Some(_) => 0.0,
-            None => start_of_picture(picture)?,
+            None => start_of_picture(picture, FIRST_PICTURE)?,
         };
         add_sound(picture, &clips, self.speed_multiplier, delay, &with_sound)?;
         // Some formats end the picture with the sound.
@@ -1281,8 +1287,8 @@ impl VideoProcessor {
     }
 }
 
-fn start_of_picture(path: &Path) -> Result<f64> {
-    first_picture(path)
+fn start_of_picture(path: &Path, stream: &[&str]) -> Result<f64> {
+    first_picture(path, stream)
         .with_context(|| format!("Cannot use the picture of {path}", path = path.display()))
 }
 

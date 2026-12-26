@@ -200,6 +200,22 @@ fn stabilized_clip_keeps_early_sound_in_sync() -> Result<()> {
     assert_stabilized_sync(early, &routes)
 }
 
+/// Without a filter FFmpeg takes the default picture, which is not the first here
+/// and starts later.
+#[test]
+fn stabilized_clip_follows_the_picture_that_ffmpeg_takes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "in.mov", 0.8, &words(LATE))?;
+    ffmpeg(
+        dir,
+        "-v error -copyts -i in.mov -f lavfi -i color=black:s=48x32:r=60:d=2 -map 1:v -map 0 -c copy -c:v:0 libx264 -disposition:v:0 0 -disposition:v:1 default two.mov",
+    )?;
+    encode(dir, &["two.mov"], &["--stabilize"])?;
+    assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    Ok(())
+}
+
 #[test]
 fn single_clip_retimes_sound_that_leads_the_picture() -> Result<()> {
     let dir = tempfile::tempdir()?;

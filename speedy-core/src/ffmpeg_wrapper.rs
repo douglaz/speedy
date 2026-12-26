@@ -334,6 +334,16 @@ impl FFmpegCommand {
         self
     }
 
+    /// The options with which a probe gets the picture that this command takes
+    /// from a single input: a filter gets the first, else FFmpeg chooses.
+    pub(crate) fn picture_stream(&self) -> &'static [&'static str] {
+        if self.video_filters.is_empty() {
+            &["-an", "-sn", "-dn"]
+        } else {
+            FIRST_PICTURE
+        }
+    }
+
     /// Drop audio entirely: do not build audio filters, and map only video.
     pub fn video_only(mut self) -> Self {
         self.video_only = true;
@@ -1168,11 +1178,14 @@ fn stream_duration(stream: &serde_json::Value) -> Option<f64> {
     seconds(&stream["duration"]).filter(|&d| d > 0.0)
 }
 
+pub(crate) const FIRST_PICTURE: &[&str] = &["-map", "0:v:0"];
+
 /// The timestamp of the first picture that can be decoded. The start time of the
-/// stream does not tell: a recording can begin between two keyframes.
-pub(crate) fn first_picture(path: &Path) -> Result<f64> {
-    let options = "-map 0:v:0 -frames:v 1 -enc_time_base:v 1:90000";
-    first_timestamp(path, &options.split(' ').collect::<Vec<_>>())
+/// stream does not tell: a recording can begin between two keyframes. `stream`
+/// are the options that choose the stream.
+pub(crate) fn first_picture(path: &Path, stream: &[&str]) -> Result<f64> {
+    let first = ["-frames:v", "1", "-enc_time_base:v", "1:90000"];
+    first_timestamp(path, &[stream, &first].concat())
 }
 
 /// The timestamp of the first sound. Fails if the first part of the track cannot
