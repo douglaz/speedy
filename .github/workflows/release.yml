@@ -21,6 +21,7 @@ jobs:
   build-linux:
     name: Build Linux Binary
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,8 +42,10 @@ jobs:
           cp result/bin/speedy artifacts/linux-x86_64-static/
           chmod +x artifacts/linux-x86_64-static/speedy
           # Verify it's actually static
-          file artifacts/linux-x86_64-static/speedy
-          ldd artifacts/linux-x86_64-static/speedy 2>&1 | grep -q "not a dynamic executable" && echo "✓ Static binary" || exit 1
+          BIN=artifacts/linux-x86_64-static/speedy
+          file "$BIN"
+          # Not `ldd`: it reports the static-pie binary as "statically linked".
+          file "$BIN" | grep -Eq 'static-pie linked|statically linked'
       
       - name: Create checksums
         run: |
@@ -69,6 +72,7 @@ jobs:
   build-macos:
     name: Build macOS Binaries
     runs-on: macos-latest
+    timeout-minutes: 60
     
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,14 +87,14 @@ jobs:
       
       - name: Build x86_64 macOS
         run: |
-          cargo build --release --target x86_64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
           mkdir -p artifacts/macos-x86_64
           cp target/x86_64-apple-darwin/release/speedy artifacts/macos-x86_64/
           chmod +x artifacts/macos-x86_64/speedy
       
       - name: Build ARM64 macOS (Apple Silicon)
         run: |
-          cargo build --release --target aarch64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
           mkdir -p artifacts/macos-aarch64
           cp target/aarch64-apple-darwin/release/speedy artifacts/macos-aarch64/
           chmod +x artifacts/macos-aarch64/speedy
@@ -120,6 +124,7 @@ jobs:
   build-windows:
     name: Build Windows Binary
     runs-on: windows-latest
+    timeout-minutes: 60
     
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,7 +139,7 @@ jobs:
       
       - name: Build x86_64 Windows
         run: |
-          cargo build --release --target x86_64-pc-windows-msvc
+          cargo build --locked --release --target x86_64-pc-windows-msvc
           New-Item -ItemType Directory -Force -Path artifacts/windows-x86_64
           Copy-Item target/x86_64-pc-windows-msvc/release/speedy.exe artifacts/windows-x86_64/
       
@@ -168,6 +173,7 @@ jobs:
     name: Create GitHub Release
     needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     
     permissions:
@@ -189,6 +195,7 @@ jobs:
           mv release-artifacts/speedy-linux-binaries/* release-files/
           mv release-artifacts/speedy-macos-binaries/* release-files/
           mv release-artifacts/speedy-windows-binaries/* release-files/
+          (cd release-files && sha256sum -- *.tar.gz *.zip > SHA256SUMS)
           ls -la release-files/
       
       - name: Get version from tag
@@ -196,10 +203,11 @@ jobs:
         run: echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
       
       - name: Create release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          cat > release-notes.md << 'EOF'
-          ## Speedy ${{ steps.version.outputs.version }}
-          
+          printf '## Speedy %s\n\n' "$VERSION" > release-notes.md
+          cat >> release-notes.md << 'EOF'
           A powerful command-line video processing tool built with Rust and FFmpeg.
           
           ### Installation
@@ -246,18 +254,21 @@ jobs:
           
           ### Verify Checksums
           
-          Each archive contains a `.sha256` file with the binary's checksum.
+          `SHA256SUMS` lists the checksum of every archive. In your download folder:
           
           ```bash
-          # Linux/macOS
-          cd speedy-<platform>/
-          sha256sum -c speedy.sha256
+          # Linux
+          sha256sum --check --ignore-missing SHA256SUMS
           
-          # Windows (PowerShell)
-          cd speedy-windows-x86_64/
-          Get-FileHash speedy.exe -Algorithm SHA256
+          # macOS
+          shasum -a 256 --check --ignore-missing SHA256SUMS
+
+          # Windows (PowerShell): compare with the matching line in SHA256SUMS
+          Get-FileHash speedy-windows-x86_64.zip -Algorithm SHA256
           ```
           
+          Each archive also contains a `speedy.sha256` file for the binary itself.
+
           ### Features
           
           - Speed adjustment with automatic audio pitch correction
@@ -274,7 +285,7 @@ jobs:
           speedy -i input.mp4 -o output.mp4 --speed 2.0
           
           # Apply a preset for DJI D-Log footage
-          speedy -i drone.mp4 -o processed.mp4 --preset dji-dlog
+          speedy -i drone.mp4 -o processed.mp4 --preset mavic4pro-dlog
           
           # List all available presets
           speedy --list-presets
@@ -282,7 +293,7 @@ jobs:
           
           ### Documentation
           
-          For full documentation, visit: https://github.com/yourusername/speedy
+          For full documentation, visit: https://github.com/douglaz/speedy
           
           EOF
       
@@ -291,7 +302,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh release create "$VERSION" \
+          prerelease=()
+          case "$VERSION" in
+            *-rc*) prerelease=(--prerelease) ;;
+          esac
+          gh release create "$VERSION" "${prerelease[@]}" \
             --title "Speedy $VERSION" \
             --notes-file release-notes.md \
             release-files/*
