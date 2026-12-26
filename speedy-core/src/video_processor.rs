@@ -7,8 +7,8 @@ use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{
-    StitchAudio, absolutize, capture, ensure_not_interrupted, first_picture, first_sound,
-    holds_sound, tool, video_duration_from_packets,
+    StitchAudio, absolutize, capture, ensure_not_interrupted, first_picture, first_sound, tool,
+    video_duration_from_packets,
 };
 use crate::stabilize::{self, VidstabParams};
 use crate::{
@@ -634,16 +634,42 @@ impl VideoProcessor {
         Ok(())
     }
 
-    /// The unstabilized route: one ffmpeg command, written to `output`.
+    /// The unstabilized route: one ffmpeg command, written to `output`. Sound
+    /// must not stop a stitch: if it fails with sound, it is made without.
     fn encode(
         &self,
         mut infos: Vec<VideoInfo>,
         profile_lut: Option<&Path>,
         output: &Path,
     ) -> Result<()> {
-        if infos.len() > 1 && infos.iter().any(|info| info.has_audio) {
-            self.prepare_stitch_audio(&mut infos)?;
+        let has_sound = |infos: &[VideoInfo]| infos.iter().any(|info| info.has_audio);
+        if infos.len() > 1 && has_sound(&infos) {
+            let result = self.prepare_stitch_audio(&mut infos).and_then(|()| {
+                let sound = has_sound(&infos);
+                if sound {
+                    self.encode_once(infos.clone(), profile_lut, output)?;
+                }
+                Ok(sound)
+            });
+            match result {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    ensure_not_interrupted()?;
+                    log::warn!("Stitching with sound failed; stitching without it: {e:#}");
+                    infos.iter_mut().for_each(|info| info.has_audio = false);
+                }
+            }
         }
+        self.encode_once(infos, profile_lut, output)
+    }
+
+    fn encode_once(
+        &self,
+        infos: Vec<VideoInfo>,
+        profile_lut: Option<&Path>,
+        output: &Path,
+    ) -> Result<()> {
         let info = &infos[0];
         // Probe the first video stream's frame rate specifically, so a file
         // whose first stream is audio/data does not feed a bogus fps into
@@ -685,60 +711,37 @@ impl VideoProcessor {
     }
 
     /// Complete what the probe says about the sound and the picture of stitched
-    /// clips. Sound that cannot be used is dropped with a warning, because it
-    /// must not stop the stitch.
+    /// clips. A clip whose sound cannot be used becomes silent, with a warning.
     fn prepare_stitch_audio(&self, infos: &mut [VideoInfo]) -> Result<()> {
-        let mut obstacle = (!holds_sound(&self.output_path)).then(|| {
-            format!(
-                "{output} cannot hold it",
-                output = self.output_path.display()
-            )
-        });
-        for (path, info) in self.inputs.iter().zip(infos.iter_mut()) {
-            if obstacle.is_some() {
-                break;
-            }
-            if info.video_duration.is_none() {
-                let fps = probe_video_fps(path, info.fps);
-                let frame_duration = fps_string_value(&fps).map_or(0.0, f64::recip);
-                match video_duration_from_packets(path, frame_duration) {
-                    Ok(duration) => info.video_duration = Some(duration),
-                    Err(e) => obstacle = Some(format!("{e:#}")),
+        for (path, info) in self.inputs.iter().zip(infos) {
+            let duration = match info.video_duration {
+                Some(duration) => duration,
+                None => {
+                    let fps = probe_video_fps(path, info.fps);
+                    let frame_duration = fps_string_value(&fps).map_or(0.0, f64::recip);
+                    video_duration_from_packets(path, frame_duration)?
                 }
-            }
+            };
+            let picture = first_picture(path).with_context(|| {
+                format!("Cannot use the picture of {path}", path = path.display())
+            })?;
             // The picture is shorter by what cannot be decoded, with sound or without.
-            match first_picture(path) {
-                Ok(picture) => {
-                    let lost = picture - info.video_start.unwrap_or(picture);
-                    info.video_duration = info.video_duration.map(|d| (d - lost).min(d));
-                    info.video_start = Some(picture);
-                }
-                Err(e) => {
-                    obstacle = Some(format!(
-                        "the picture of {path}: {e:#}",
-                        path = path.display()
-                    ))
-                }
-            }
+            let lost = picture - info.video_start.unwrap_or(picture);
+            info.video_duration = Some(duration - lost.max(0.0));
+            info.video_start = Some(picture);
             if !info.has_audio {
                 continue;
             }
             match first_sound(path) {
                 Ok(sound) => info.audio_start = Some(sound),
                 Err(e) => {
+                    ensure_not_interrupted()?;
                     log::warn!(
                         "Cannot use the sound of {path}, which will be silent: {e:#}",
                         path = path.display()
                     );
                     info.has_audio = false;
                 }
-            }
-        }
-        ensure_not_interrupted()?;
-        if let Some(obstacle) = obstacle {
-            log::warn!("The sound of the clips will be dropped: {obstacle}");
-            for info in infos {
-                info.has_audio = false;
             }
         }
         Ok(())

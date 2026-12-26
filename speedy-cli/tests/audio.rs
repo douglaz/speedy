@@ -409,6 +409,8 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
         "-c copy -bsf:a noise=drop=1 empty.mkv",
         "-c:v copy -c:a flac unknown.mkv",
         "-c:v copy -an raw.h264",
+        // Broken from the third second on, which only the encode finds out.
+        "-vf tpad=stop_duration=10 -af apad=whole_dur=12 -c:a aac -bsf:a noise=amount='if(lt(n,110),1e9,1)' broken.mkv",
         "-itsoffset 2 -i good.mov -map 1:v -map 0:a -c copy over.mkv",
     ] {
         ffmpeg(dir, &format!("-v error -i good.mov {args}"))?;
@@ -421,12 +423,16 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
         // Its sound is over before the picture starts.
         ("over.mkv", "out.mp4", "48000,2"),
         ("raw.h264", "out.mp4", ""),
-        ("good.mov", "out.h264", ""),
+        ("broken.mkv", "out.mp4", ""),
+        // A format without sound.
+        ("good.mov", "out.mjpeg --codec mjpeg", ""),
     ] {
         let run = Command::new(env!("CARGO_BIN_EXE_speedy"))
             .current_dir(dir)
-            .args(["-i", first, "good.mov", "-o", out])
+            .args(["-i", first, "good.mov", "-o"])
+            .args(out.split(' '))
             .output()?;
+        let out = out.split(' ').next().unwrap_or(out);
         let log = String::from_utf8_lossy(&run.stderr);
         ensure!(run.status.success(), "{first} to {out}: {log}");
         let warns = first != "over.mkv";

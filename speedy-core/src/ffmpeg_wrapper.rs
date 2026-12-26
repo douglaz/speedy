@@ -944,19 +944,6 @@ pub fn is_mp4_family(path: &Path) -> bool {
     )
 }
 
-/// Whether a file with `path`'s extension can hold the picture and, with
-/// FFmpeg's defaults, 48 kHz stereo sound. Raw streams and image formats hold
-/// one picture track only, and 3GP gets a telephone codec.
-pub(crate) fn holds_sound(path: &Path) -> bool {
-    const SILENT: [&str; 18] = [
-        "h264", "264", "avc", "h265", "265", "hevc", "h266", "266", "vvc", "obu", "ivf", "m1v",
-        "m2v", "y4m", "gif", "apng", "3gp", "3g2",
-    ];
-    !path
-        .extension()
-        .is_some_and(|ext| SILENT.iter().any(|silent| ext.eq_ignore_ascii_case(silent)))
-}
-
 /// Check if FFmpeg is available and return version info
 pub fn check_ffmpeg() -> Result<String> {
     let output = tool("ffmpeg")
