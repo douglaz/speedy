@@ -381,28 +381,25 @@ fn stitch_retimes_sound_even_when_the_first_clip_is_silent() -> Result<()> {
     Ok(())
 }
 
+fn ffmpeg(dir: &Path, args: &str) -> Result<Vec<u8>> {
+    output(dir, "ffmpeg", &args.split(' ').collect::<Vec<_>>())
+}
+
 /// None of these may stop a stitch: it worked while stitches were silent.
 #[test]
 fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
-    let tone = ["-f", "lavfi", "-i", "sine=f=600:d=0.5,adelay=800"];
-    clip(
-        dir,
-        "good.mov",
-        0.8,
-        &["-itsoffset", "0.25", "-f", "lavfi", "-i", tone[3]],
-    )?;
-    let copy = |options: &[&str], name| {
-        let mut args = vec!["-v", "error", "-i", "good.mov"];
-        args.extend_from_slice(options);
-        args.push(name);
-        output(dir, "ffmpeg", &args)
-    };
-    copy(&["-c", "copy", "-bsf:a", "noise=drop=1"], "empty.mkv")?;
-    copy(&["-c:v", "copy", "-c:a", "flac"], "flac.mkv")?;
-    copy(&["-c:v", "copy", "-an"], "raw.h264")?;
-    let mut unknown = std::fs::read(dir.join("flac.mkv"))?;
+    let tone = "-itsoffset 0.25 -f lavfi -i sine=f=600:d=0.5,adelay=800";
+    clip(dir, "good.mov", 0.8, &tone.split(' ').collect::<Vec<_>>())?;
+    for args in [
+        "-c copy -bsf:a noise=drop=1 empty.mkv",
+        "-c:v copy -c:a flac unknown.mkv",
+        "-c:v copy -an raw.h264",
+    ] {
+        ffmpeg(dir, &format!("-v error -i good.mov {args}"))?;
+    }
+    let mut unknown = std::fs::read(dir.join("unknown.mkv"))?;
     let codec = unknown.windows(6).position(|id| id == b"A_FLAC");
     unknown[codec.context("no codec ID")?..][..6].copy_from_slice(b"A_NONE");
     std::fs::write(dir.join("unknown.mkv"), unknown)?;
@@ -437,57 +434,21 @@ fn sound_stays_in_sync_when_the_first_pictures_are_unusable() -> Result<()> {
     let dir = dir.path();
     let picture = "color=black:s=96x64:r=60:d=2,drawbox=c=white:t=fill:enable='between(t,1.4,1.6)'";
     let sound = "sine=f=600:d=0.5,adelay=1400,apad=whole_dur=2";
-    output(
+    ffmpeg(
         dir,
-        "ffmpeg",
-        &[
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            picture,
-            "-f",
-            "lavfi",
-            "-i",
-            sound,
-            "-c:v",
-            "libx264",
-            "-g",
-            "60",
-            "-sc_threshold",
-            "0",
-            "-threads:v",
-            "1",
-            "-c:a",
-            "mp2",
-            "all.ts",
-        ],
+        &format!(
+            "-v error -f lavfi -i {picture} -f lavfi -i {sound} -c:v libx264 -g 60 -sc_threshold 0 -threads:v 1 -c:a mp2 all.ts"
+        ),
     )?;
     // Drop the first keyframe: the next one is a second later.
-    output(
+    ffmpeg(
         dir,
-        "ffmpeg",
-        &[
-            "-v",
-            "error",
-            "-copyts",
-            "-i",
-            "all.ts",
-            "-c",
-            "copy",
-            "-bsf:v",
-            "noise=drop='lt(n,6)'",
-            "cut.ts",
-        ],
+        "-v error -copyts -i all.ts -c copy -bsf:v noise=drop='lt(n,6)' cut.ts",
     )?;
-    for (inputs, speed) in [(&["cut.ts", "cut.ts"][..], "1"), (&["cut.ts"], "2")] {
+    for (inputs, speed) in [(&["cut.ts"][..], "2"), (&["cut.ts", "cut.ts"], "1")] {
         encode(dir, inputs, &["--speed", speed])?;
-        assert_sync(
-            &flashes(dir, "out.mp4")?,
-            &samples(dir, "out.mp4")?,
-            inputs.len(),
-        );
+        let picture = flashes(dir, "out.mp4")?;
+        assert_sync(&picture, &samples(dir, "out.mp4")?, inputs.len());
     }
     Ok(())
 }
