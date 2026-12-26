@@ -91,7 +91,9 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   older versions leave only the damaged part silent.
 - Below half speed, the sound is early: about 0.1 s at quarter speed, and more at
   slower speeds.
-- Stabilized output is video-only.
+- Stabilized output keeps its sound, from the first picture on. If the sound
+  cannot be used, or the output format cannot hold it, the video is silent, with
+  a warning.
 - The output has to be a regular file: links, devices and playlists (`.m3u8`,
   `.mpd`) are refused. The video is first written inside a private
   `.speedy-tmp-*` directory next to it. A killed run leaves that behind, and you

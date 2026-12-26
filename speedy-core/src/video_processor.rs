@@ -7,8 +7,8 @@ use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{
-    StitchAudio, absolutize, capture, ensure_not_interrupted, first_picture, first_sound, tool,
-    video_span_from_packets,
+    StitchAudio, absolutize, add_sound, capture, ensure_not_interrupted, first_picture,
+    first_sound, tool, video_span_from_packets,
 };
 use crate::stabilize::{self, VidstabParams};
 use crate::{
@@ -725,27 +725,12 @@ impl VideoProcessor {
                     duration
                 }
             };
-            let picture = first_picture(path).with_context(|| {
-                format!("Cannot use the picture of {path}", path = path.display())
-            })?;
+            let picture = start_of_picture(path)?;
             // The picture is shorter by what cannot be decoded, with sound or without.
             let lost = picture - info.video_start.unwrap_or(picture);
             info.video_duration = Some(duration - lost.max(0.0));
             info.video_start = Some(picture);
-            if !info.has_audio {
-                continue;
-            }
-            match first_sound(path) {
-                Ok(sound) => info.audio_start = Some(sound),
-                Err(e) => {
-                    ensure_not_interrupted()?;
-                    log::warn!(
-                        "Cannot use the sound of {path}, which will be silent: {e:#}",
-                        path = path.display()
-                    );
-                    info.has_audio = false;
-                }
-            }
+            check_sound(path, info)?;
         }
         Ok(())
     }
@@ -1154,7 +1139,8 @@ impl VideoProcessor {
     /// and stabilized independently before concatenation, so smoothing never
     /// crosses a cut (no artificial pan at boundaries). Motion is detected on a
     /// brightness-normalized copy so exposure (EV) changes don't induce shake.
-    /// Stabilized output is video-only, and written to `output`.
+    /// The result is written to `output`. The sound is added once the picture is
+    /// finished, and must not stop the run: if it fails, the picture stays.
     fn encode_stabilized(
         &self,
         infos: &[VideoInfo],
@@ -1164,11 +1150,6 @@ impl VideoProcessor {
         if self.hw_accel {
             log::warn!(
                 "--hw-accel is not applied on the stabilization path; grade/detect/transform use the software codec"
-            );
-        }
-        if infos.iter().any(|i| i.has_audio) {
-            log::warn!(
-                "The input has audio, but stabilized output is video-only; audio will be dropped"
             );
         }
         let mut params = VidstabParams::default();
@@ -1237,8 +1218,83 @@ impl VideoProcessor {
         if stitch.is_some() {
             stabilize::concat(&segments, output)?;
         }
+        if infos.iter().any(|clip| clip.has_audio)
+            && let Err(e) = self.add_stabilized_sound(infos.to_vec(), &segments, output)
+        {
+            ensure_not_interrupted()?;
+            log::warn!("Adding the sound failed; the video will be silent: {e:#}");
+        }
         Ok(())
     }
+
+    /// Replace the finished `picture` with one that has the sound of the clips.
+    /// `segments` are the parts it was made of, one for each clip.
+    fn add_stabilized_sound(
+        &self,
+        mut infos: Vec<VideoInfo>,
+        segments: &[PathBuf],
+        picture: &Path,
+    ) -> Result<()> {
+        let mut clips = Vec::with_capacity(infos.len());
+        for ((path, info), segment) in self.inputs.iter().zip(&mut infos).zip(segments) {
+            check_sound(path, info)?;
+            if info.has_audio {
+                info.video_start = Some(start_of_picture(path)?);
+            }
+            // As long as the join made it, so that no rounding adds up.
+            let duration = get_video_info(segment)?.duration * self.speed_multiplier;
+            ensure!(
+                duration > 0.0,
+                "the output format has no timing for sound to follow"
+            );
+            let sound = StitchAudio {
+                offset: info.has_audio.then(|| info.audio_offset()),
+                duration,
+            };
+            clips.push((path.as_path(), sound));
+        }
+        if clips.iter().all(|(_, sound)| sound.offset.is_none()) {
+            return Ok(());
+        }
+        log::info!("Adding the sound");
+        let mut with_sound = picture.with_file_name("sound");
+        if let Some(extension) = picture.extension() {
+            with_sound.set_extension(extension);
+        }
+        add_sound(picture, &clips, self.speed_multiplier, &with_sound)?;
+        // Some formats end the picture with the sound.
+        ensure!(
+            stabilize::frame_count(&with_sound) == stabilize::frame_count(picture),
+            "the picture did not stay complete"
+        );
+        std::fs::rename(&with_sound, picture)?;
+        Ok(())
+    }
+}
+
+fn start_of_picture(path: &Path) -> Result<f64> {
+    first_picture(path)
+        .with_context(|| format!("Cannot use the picture of {path}", path = path.display()))
+}
+
+/// Find out when the sound of a clip starts. A clip whose sound cannot be used
+/// becomes silent, with a warning.
+fn check_sound(path: &Path, info: &mut VideoInfo) -> Result<()> {
+    if !info.has_audio {
+        return Ok(());
+    }
+    match first_sound(path) {
+        Ok(sound) => info.audio_start = Some(sound),
+        Err(e) => {
+            ensure_not_interrupted()?;
+            log::warn!(
+                "Cannot use the sound of {path}, which will be silent: {e:#}",
+                path = path.display()
+            );
+            info.has_audio = false;
+        }
+    }
+    Ok(())
 }
 
 /// Number of attempts for each stabilization ffmpeg pass before giving up.

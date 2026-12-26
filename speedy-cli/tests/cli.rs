@@ -131,23 +131,6 @@ fn names_with_ffmpeg_syntax_are_taken_literally() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn stabilizing_clips_with_sound_warns_that_audio_is_dropped() -> Result<()> {
-    let dir = clips()?;
-    for inputs in [&["a.mp4"][..], &["a.mp4", "b.mp4"]] {
-        let mut args = vec!["-i"];
-        args.extend_from_slice(inputs);
-        args.extend_from_slice(&["-o", "out.mp4", "--stabilize"]);
-        let run = speedy(dir.path(), &args)?;
-        let log = stderr(&run);
-        assert!(log.contains("audio will be dropped"), "{log}");
-        assert!(run.status.success(), "{log}");
-        let video = speedy_core::get_video_info(dir.path().join("out.mp4"))?;
-        assert_eq!((video.width, video.has_audio), (128, false));
-    }
-    Ok(())
-}
-
 /// The largest difference between neighbouring frames, away from the borders: one
 /// frame out of place is enough to make a video jump. The second number is the
 /// detail in the last frame, the difference between neighbouring pixels.
@@ -300,19 +283,19 @@ fn no_pass_gets_both_rate_controls() -> Result<()> {
     Ok(())
 }
 
-/// FFmpeg opens the output, writes a part of it, and then fails, or hangs until
-/// speedy gets a signal.
+/// FFmpeg opens the output, or `file` next to it, writes a part of it, and then
+/// fails, or hangs until speedy gets a signal.
 #[cfg(unix)]
-fn assert_unfinished_run_changes_nothing(route: &[&str]) -> Result<()> {
+fn assert_unfinished_run_changes_nothing(
+    route: &[&str],
+    file: &str,
+    ends: &[(&str, Option<&str>)],
+) -> Result<()> {
     let clips = clips()?;
     let dir = clips.path();
     let out = dir.join("out");
     std::fs::create_dir(&out)?;
-    for (end, signal) in [
-        ("exit 1", None),
-        ("exec sleep 60", Some("INT")),
-        ("exec sleep 60", Some("TERM")),
-    ] {
+    for &(end, signal) in ends {
         for old in [None, Some("precious")] {
             let started = dir.join("started");
             let _ = std::fs::remove_file(&started);
@@ -321,7 +304,7 @@ fn assert_unfinished_run_changes_nothing(route: &[&str]) -> Result<()> {
                 std::fs::write(out.join("out.mp4"), old)?;
             }
             let hook = format!(
-                "case \"$1 $last\" in -y*'{out}'/*) echo partial >\"$last\"; echo >'{started}'; {end};; esac",
+                "case \"$1 $last\" in -y*'{out}'/*/{file}) echo partial >\"$last\"; echo >'{started}'; {end};; esac",
                 out = out.display(),
                 started = started.display()
             );
@@ -408,15 +391,29 @@ fn a_replaced_output_keeps_its_group() -> Result<()> {
 }
 
 #[cfg(unix)]
+const ENDS: [(&str, Option<&str>); 3] = [
+    ("exit 1", None),
+    ("exec sleep 60", Some("INT")),
+    ("exec sleep 60", Some("TERM")),
+];
+
+#[cfg(unix)]
 #[test]
 fn a_failed_or_interrupted_run_leaves_the_output_alone() -> Result<()> {
-    assert_unfinished_run_changes_nothing(&["a.mp4"])
+    assert_unfinished_run_changes_nothing(&["a.mp4"], "out.mp4", &ENDS)
 }
 
 #[cfg(unix)]
 #[test]
 fn a_failed_or_interrupted_stabilized_run_leaves_the_output_alone() -> Result<()> {
-    assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"])
+    assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"], "out.mp4", &ENDS)
+}
+
+/// A failure would only make the video silent.
+#[cfg(unix)]
+#[test]
+fn an_interrupt_while_sound_is_added_leaves_the_output_alone() -> Result<()> {
+    assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"], "sound.mp4", &ENDS[1..])
 }
 
 /// In a directory that others may write to, they could swap a file there for a
@@ -437,7 +434,7 @@ fn the_output_is_encoded_in_a_private_directory() -> Result<()> {
         std::fs::write(out.join("out.mp4"), "old")?;
         // What FFmpeg finds as it starts to write the output.
         let hook = format!(
-            "case \"$1 $last\" in -y*'{out}'/*) d=$(dirname \"$last\"); {{ echo \"$last\"; ls -ld \"$d\"; ls -A \"$d\"; }} >'{dir}/seen'; cp '{out}/out.mp4' '{dir}/during';; esac",
+            "case \"$1 $last\" in -y*'{out}'/*/out.mp4) d=$(dirname \"$last\"); {{ echo \"$last\"; ls -ld \"$d\"; ls -A \"$d\"; }} >'{dir}/seen'; cp '{out}/out.mp4' '{dir}/during';; esac",
             out = out.display(),
             dir = dir.display()
         );
