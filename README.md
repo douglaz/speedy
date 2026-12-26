@@ -17,8 +17,10 @@ color grading, HDR delivery and stabilization.
 
 ## Quick start
 
-Install FFmpeg 4.3 or later (`sudo apt install ffmpeg`, `brew install ffmpeg`,
-or [ffmpeg.org](https://ffmpeg.org/download.html)), then build Speedy with Rust
+Install FFmpeg 4.3 or later: `sudo apt install ffmpeg`, `brew install ffmpeg-full`,
+or [ffmpeg.org](https://ffmpeg.org/download.html). Homebrew does not put
+`ffmpeg-full` on `PATH`; add the `bin` folder in `brew --prefix ffmpeg-full`. Its
+plain `ffmpeg` works too, but without `--stabilize`. Then build Speedy with Rust
 1.88 or later:
 
 ```bash

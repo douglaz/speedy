@@ -237,7 +237,8 @@ fn run() -> Result<()> {
             eprintln!();
             eprintln!("Installation instructions:");
             eprintln!("  Ubuntu/Debian: sudo apt install ffmpeg");
-            eprintln!("  macOS:         brew install ffmpeg");
+            eprintln!("  macOS:         brew install ffmpeg-full");
+            eprintln!("                 export PATH=\"$(brew --prefix ffmpeg-full)/bin:$PATH\"");
             eprintln!("  Windows:       Download from https://ffmpeg.org/download.html");
             eprintln!();
             eprintln!("Details: {}", e);
