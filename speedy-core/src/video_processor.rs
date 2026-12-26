@@ -1,10 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::ffi::OsString;
 use std::fs::{OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use tempfile::{TempDir, TempPath};
+use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{absolutize, capture, ensure_not_interrupted, tool};
@@ -23,11 +22,11 @@ const HDR_DEFAULT_QUALITY: u8 = 18;
 /// CRF used for Rec.709 output when no quality is set.
 const SDR_DEFAULT_QUALITY: u8 = 23;
 
-/// Start of the name a run encodes under before the finished file is renamed to
-/// the output. A run that is killed leaves such a file behind.
+/// Start of the name of the directory a run encodes in before the finished file
+/// is renamed to the output. A run that is killed leaves it behind.
 const OUTPUT_TEMP_PREFIX: &str = ".speedy-tmp-";
 
-/// Whether `path` is named like the unfinished output of a run.
+/// Whether `path` is named like the temporary directory of a run.
 pub fn is_output_temp(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name.to_string_lossy().starts_with(OUTPUT_TEMP_PREFIX))
@@ -603,16 +602,19 @@ impl VideoProcessor {
 
         let profile_lut = self.wanted_profile_lut();
         let profile_lut = profile_lut.as_ref().map(|lut| lut.path.as_path());
-        let temp = self.create_output_temp()?;
+        let (staging, encoded) = self.create_staging()?;
 
         // Stabilization needs a different pipeline (per-clip, two-pass vidstab),
         // so route it out before building the single stitch/grade command.
         if self.stabilize {
-            self.encode_stabilized(&infos, profile_lut, &temp)?;
+            self.encode_stabilized(&infos, profile_lut, &encoded)?;
         } else {
-            self.encode(infos, profile_lut, &temp)?;
+            self.encode(infos, profile_lut, &encoded)?;
         }
-        self.publish(temp)?;
+        self.publish(&encoded)?;
+        if let Err(e) = staging.close() {
+            log::warn!("Could not remove the temporary directory: {e}");
+        }
 
         log::info!("Video processing completed successfully!");
         log::info!("Output saved to: {:?}", self.output_path);
@@ -730,51 +732,38 @@ impl VideoProcessor {
         Ok(Some(permissions))
     }
 
-    /// Create the file this run encodes into, removed again when dropped. It is
-    /// next to the output, so that it can be renamed over it, and has the same
-    /// extension, from which ffmpeg picks the container.
-    fn create_output_temp(&self) -> Result<TempPath> {
+    /// Create the directory this run encodes into, removed again when dropped,
+    /// and name the file to write there. The directory is next to the output, so
+    /// that the file can be renamed over it, and closed to others, so that they
+    /// cannot put a link in the file's place before ffmpeg opens it. The file
+    /// has the output's extension, from which ffmpeg picks the container.
+    fn create_staging(&self) -> Result<(TempDir, PathBuf)> {
         let output = absolutize(&self.output_path);
-        let dir = output
+        let parent = output
             .parent()
             .with_context(|| format!("Invalid output path {path}", path = output.display()))?;
-        let mut suffix = OsString::new();
+        let staging = private_temp_dir(OUTPUT_TEMP_PREFIX, parent)?;
+        let mut file = staging.path().join("out");
         if let Some(extension) = output.extension() {
-            suffix.push(".");
-            suffix.push(extension);
+            file.set_extension(extension);
         }
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(OUTPUT_TEMP_PREFIX).suffix(&suffix);
-        // Like any new file (the umask applies), not tempfile's private 0600; a
-        // private output that is being replaced stays private.
-        #[cfg(unix)]
-        builder.permissions(
-            self.check_output()?
-                .unwrap_or(std::os::unix::fs::PermissionsExt::from_mode(0o666)),
-        );
-        let temp = builder.tempfile_in(dir).with_context(|| {
-            format!("Failed to create a temp file in {dir}", dir = dir.display())
-        })?;
-        Ok(temp.into_temp_path())
+        Ok((staging, file))
     }
 
     /// Move the finished encode to the output path in one step.
-    fn publish(&self, temp: TempPath) -> Result<()> {
+    fn publish(&self, finished: &Path) -> Result<()> {
         ensure_not_interrupted()?;
         // Look again: the encode may have taken hours.
         if let Some(permissions) = self.check_output()? {
-            std::fs::set_permissions(&temp, permissions)
+            std::fs::set_permissions(finished, permissions)
                 .context("Failed to copy the permissions of the old output")?;
         }
-        temp.persist(&self.output_path)
-            // The full error would keep the temp file until it is dropped.
-            .map_err(|e| e.error)
-            .with_context(|| {
-                format!(
-                    "Failed to move the finished video to {output}",
-                    output = self.output_path.display()
-                )
-            })
+        std::fs::rename(finished, &self.output_path).with_context(|| {
+            format!(
+                "Failed to move the finished video to {output}",
+                output = self.output_path.display()
+            )
+        })
     }
 
     /// Build the single ffmpeg command for an unstabilized run from already
@@ -1102,7 +1091,7 @@ impl VideoProcessor {
         };
         let inter_rate = Some(RateControl::Crf(inter_crf)).filter(|rate| rate.suits(enc.codec));
 
-        let tmp = private_temp_dir("speedy-stab-")?;
+        let tmp = private_temp_dir("speedy-stab-", &std::env::temp_dir())?;
 
         // Stitched segments get a common size and frame rate, so the
         // stream-copy concat sees matching frames and time bases.
@@ -1234,7 +1223,7 @@ fn fps_string_value(s: &str) -> Option<f64> {
 fn embedded_lut(name: &str) -> Option<ProfileLut> {
     let (_, content) = EMBEDDED_LUTS.iter().find(|(n, _)| *n == name)?;
     let write = || -> Result<ProfileLut> {
-        let dir = private_temp_dir("speedy-lut-")?;
+        let dir = private_temp_dir("speedy-lut-", &std::env::temp_dir())?;
         let path = dir.path().join(name);
         std::fs::write(&path, content)?;
         Ok(ProfileLut {
@@ -1249,12 +1238,17 @@ fn embedded_lut(name: &str) -> Option<ProfileLut> {
 
 /// Freshly created with a random name, so no other user can plant links in it,
 /// and closed to them. Removed on drop.
-fn private_temp_dir(prefix: &str) -> Result<TempDir> {
+fn private_temp_dir(prefix: &str, parent: &Path) -> Result<TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix);
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    builder.tempdir().context("Failed to create temp dir")
+    builder.tempdir_in(parent).with_context(|| {
+        format!(
+            "Failed to create a temp dir in {parent}",
+            parent = parent.display()
+        )
+    })
 }
 
 /// Validate a speed multiplier. `1.0` (no-op) is fine; otherwise it must be

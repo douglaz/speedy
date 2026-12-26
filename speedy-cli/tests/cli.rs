@@ -307,6 +307,54 @@ fn a_failed_or_interrupted_stabilized_run_leaves_the_output_alone() -> Result<()
     assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"])
 }
 
+/// In a directory that others may write to, they could swap a file there for a
+/// link before FFmpeg opens it.
+#[cfg(unix)]
+#[test]
+fn the_output_is_encoded_in_a_private_directory() -> Result<()> {
+    let clips = clips()?;
+    let dir = clips.path();
+    let out = dir.join("out");
+    std::fs::create_dir(&out)?;
+    for route in [
+        &["a.mp4"][..],
+        &["a.mp4", "--stabilize"],
+        &["a.mp4", "b.mp4", "--stabilize"],
+    ] {
+        std::fs::write(out.join("out.mp4"), "old")?;
+        // What FFmpeg finds as it starts to write the output.
+        let hook = format!(
+            "case \"$1 $last\" in -y*'{out}'/*) d=$(dirname \"$last\"); {{ echo \"$last\"; ls -ld \"$d\"; ls -A \"$d\"; }} >'{dir}/seen'; cp '{out}/out.mp4' '{dir}/during';; esac",
+            out = out.display(),
+            dir = dir.display()
+        );
+        let run = hooked(dir, &hook)?
+            .arg("-i")
+            .args(route)
+            .args(["-o", "out/out.mp4"])
+            .output()?;
+        assert!(run.status.success(), "{route:?}: {log}", log = stderr(&run));
+
+        let seen = std::fs::read_to_string(dir.join("seen"))?;
+        let lines: Vec<_> = seen.lines().collect();
+        let [file, listing] = lines[..] else {
+            anyhow::bail!("{route:?}: expected an empty directory: {seen}");
+        };
+        let staging = Path::new(file).parent().unwrap_or(Path::new(""));
+        assert_eq!(staging.parent(), Some(out.as_path()), "{route:?}: {seen}");
+        assert!(speedy_core::is_output_temp(staging), "{route:?}: {seen}");
+        assert!(file.ends_with("/out.mp4"), "{route:?}: {seen}");
+        assert!(listing.starts_with("drwx------"), "{route:?}: {seen}");
+
+        // The old output stays until the new one replaces it, and only that is
+        // left.
+        assert_eq!(std::fs::read(dir.join("during"))?, b"old", "{route:?}");
+        assert!(std::fs::metadata(out.join("out.mp4"))?.len() > 3);
+        assert_eq!(names(&out)?, ["out.mp4"], "{route:?}");
+    }
+    Ok(())
+}
+
 /// Counting the frames of a long clip takes a while. The signal goes to speedy
 /// alone, as from `kill`, so nothing else ends the `ffprobe`.
 #[cfg(unix)]
@@ -413,6 +461,10 @@ fn leftovers_of_killed_runs_are_not_inputs() -> Result<()> {
     let dir = dir.path();
     std::fs::create_dir(dir.join("out"))?;
     std::fs::write(dir.join(".speedy-tmp-x7Kq2a.mp4"), "unfinished")?;
+    for staging in [".speedy-tmp-b81Zpe", ".speedy-tmp-Qw3rTy.mp4"] {
+        std::fs::create_dir(dir.join(staging))?;
+        std::fs::write(dir.join(staging).join("out.mp4"), "unfinished")?;
+    }
     let run = speedy(dir, &["-i", ".", "-o", "out/out.mp4"])?;
     assert!(run.status.success(), "{log}", log = stderr(&run));
     assert_eq!(names(&dir.join("out"))?, ["out.mp4"]);
