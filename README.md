@@ -36,11 +36,11 @@ Intel, `x86_64` instead of `aarch64`):
 
 ```bash
 # Linux
-sha256sum --check --ignore-missing SHA256SUMS &&
+grep speedy-linux-x86_64-static.tar.gz SHA256SUMS | sha256sum --check &&
   tar xzf speedy-linux-x86_64-static.tar.gz &&
   ./speedy-linux-x86_64-static/speedy --version
 # macOS
-shasum -a 256 --check --ignore-missing SHA256SUMS &&
+grep speedy-macos-aarch64.tar.gz SHA256SUMS | shasum -a 256 --check &&
   tar xzf speedy-macos-aarch64.tar.gz && ./speedy-macos-aarch64/speedy --version
 ```
 
@@ -49,7 +49,7 @@ On Windows, in PowerShell:
 ```powershell
 $zip = "speedy-windows-x86_64.zip"
 if ((Get-FileHash $zip).Hash -eq (-split (Select-String windows SHA256SUMS).Line)[0]) {
-  Expand-Archive $zip -DestinationPath .
+  Expand-Archive $zip -DestinationPath . -Force -ErrorAction Stop
   .\speedy-windows-x86_64\speedy.exe --version
 } else { "Wrong checksum: do not use this file" }
 ```
@@ -69,7 +69,7 @@ Move the program to a folder on `PATH` to call it as `speedy`, as below.
 
 ```bash
 cargo install --locked --git https://github.com/douglaz/speedy speedy-cli   # Rust 1.88 or later
-nix build github:douglaz/speedy     # with flakes on; the static Linux binary: result/bin/speedy
+nix --extra-experimental-features 'nix-command flakes' build github:douglaz/speedy   # static, for Linux: result/bin/speedy
 ```
 
 ## Examples
