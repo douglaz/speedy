@@ -239,6 +239,8 @@ struct Messages {
     first: Vec<u8>,
     last: VecDeque<u8>,
     left_out: usize,
+    /// Whether `last` begins in the middle of a line.
+    cut: bool,
 }
 
 impl Messages {
@@ -250,7 +252,9 @@ impl Messages {
         self.first.extend(first);
         self.last.extend(last);
         let excess = self.last.len().saturating_sub(Self::HALF);
-        self.last.drain(..excess);
+        if let Some(byte) = self.last.drain(..excess).next_back() {
+            self.cut = byte != b'\n';
+        }
         self.left_out += excess;
     }
 
@@ -259,10 +263,13 @@ impl Messages {
         if self.left_out > 0 {
             // Go on with a whole line: the rest of one does not show whether it
             // was indented, as private metadata is.
-            let end = self.last.iter().position(|&byte| byte == b'\n');
-            let rest = end.map_or(self.last.len(), |end| end + 1);
-            self.last.drain(..rest);
-            let left = self.left_out + rest;
+            let mut left = self.left_out;
+            if self.cut {
+                let end = self.last.iter().position(|&byte| byte == b'\n');
+                let rest = end.map_or(self.last.len(), |end| end + 1);
+                self.last.drain(..rest);
+                left += rest;
+            }
             bytes.extend(format!("\n[{left} bytes left out]\n").bytes());
         }
         bytes.extend(self.last);
@@ -539,7 +546,7 @@ impl FFmpegCommand {
 
     /// Provide the length of the output in seconds, after any change of speed,
     /// for the percentages of [`execute`](Self::execute). Without it they count
-    /// on the length of the input, or of all inputs if they are stitched, by the
+    /// on the length of the first input, or of all if they are stitched, by the
     /// factor of [`speed`](Self::speed).
     pub fn total_duration(mut self, seconds: f64) -> Self {
         self.total_duration = Some(seconds);
@@ -1142,10 +1149,11 @@ impl FFmpegCommand {
     ///
     /// The callback gets how much of the output is written, in percent of its
     /// length, and a text that says the same. The length is that of
-    /// [`total_duration`](Self::total_duration), else that of what it plays, by the
-    /// speed; options such as `-t` do not count. The percentage only rises, and
-    /// reaches 100 when FFmpeg has succeeded, and only then. While the length is
-    /// unknown it is 0, and the text tells the seconds that are written.
+    /// [`total_duration`](Self::total_duration), else that of the first input, or
+    /// of all if they are stitched, by the speed; options such as `-t` do not
+    /// count. The percentage only rises, and reaches 100 when FFmpeg has
+    /// succeeded, and only then. While the length is unknown it is 0, and the
+    /// text tells the seconds that are written.
     ///
     /// The calls come from another thread, about two a second, and the last one
     /// before this returns. FFmpeg does not wait for them: a slow callback
@@ -1446,6 +1454,21 @@ impl VideoInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real FFmpeg does not let a test choose where the cut falls.
+    #[test]
+    fn kept_messages_go_on_with_a_whole_line() {
+        for (left, kept) in [(0, "reason\n"), (1, "")] {
+            let mut messages = Messages::default();
+            messages.add(&[b'.'; Messages::HALF]);
+            messages.add(b"left out\n");
+            let rest = "x".repeat(Messages::HALF + left - "reason\n\n".len());
+            messages.add(format!("reason\n{rest}\n").as_bytes());
+            let text = String::from_utf8(messages.into_bytes()).unwrap();
+            let (_, last) = text.split_once("bytes left out]\n").unwrap();
+            assert_eq!(last, format!("{kept}{rest}\n"));
+        }
+    }
 
     /// Collect the built command's arguments as owned strings for inspection.
     fn args_of(cmd: &Command) -> Vec<String> {
