@@ -376,6 +376,11 @@ impl StitchAudio {
 
 /// Filters that change the speed of sound but not its pitch. One `atempo` covers
 /// 0.5-2.0; they are chained for anything beyond.
+///
+/// To slow sound down, `atempo` repeats pieces of it, also before the moment they
+/// belong to. At a speed of 1/n it is early by about (n - 1) * 33 ms, somewhat
+/// more below 44.1 kHz. The delay makes up for it, and moves the end as well: see
+/// [`sound_end`].
 fn atempo_filters(multiplier: f64) -> Vec<String> {
     let mut filters = Vec::new();
     let mut rest = multiplier;
@@ -388,16 +393,27 @@ fn atempo_filters(multiplier: f64) -> Vec<String> {
         rest *= 2.0;
     }
     filters.push(format!("atempo={rest}"));
+    if multiplier < 1.0 {
+        let early = 0.033 * (1.0 / multiplier - 1.0);
+        filters.push(format!("asetpts=PTS+{early}/TB,{SYNC_AUDIO}"));
+    }
     filters
+}
+
+/// A filter that ends slowed down sound where it would end without the delay of
+/// [`atempo_filters`]. `length` is that of the source in seconds, 0 if unknown.
+pub(crate) fn sound_end(length: f64, speed: f64) -> Option<String> {
+    (speed < 1.0 && length > 0.0).then(|| format!("atrim=end={end}", end = length / speed))
 }
 
 /// Write the finished `picture` to `output` unchanged, together with the sound
 /// of the clips it was made from, `speed` times as fast and `delay` seconds
 /// late. The sound of a single clip keeps its format, and may go on after the
-/// picture. For `progress` see [`FFmpegCommand::execute`].
+/// picture, up to `length` seconds of the source. For `progress` see [`FFmpegCommand::execute`].
 pub(crate) fn add_sound(
     picture: &Path,
     clips: &[(&Path, StitchAudio)],
+    length: f64,
     speed: f64,
     delay: f64,
     output: &Path,
@@ -416,7 +432,10 @@ pub(crate) fn add_sound(
         format!("{parts}concat=n={count}:v=0:a=1", count = clips.len())
     };
     if speed != 1.0 {
-        for filter in atempo_filters(speed) {
+        for filter in atempo_filters(speed)
+            .into_iter()
+            .chain(sound_end(length, speed))
+        {
             sound.push_str(&format!(",{filter}"));
         }
     }

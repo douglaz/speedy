@@ -200,6 +200,43 @@ fn stabilized_clip_keeps_early_sound_in_sync() -> Result<()> {
     assert_stabilized_sync(early, &routes)
 }
 
+#[test]
+fn slow_sound_starts_with_its_picture() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    // The tone starts with the flash and ends with the picture.
+    let tone = "-itsoffset 1.05 -f lavfi -i sine=f=600:d=1.2";
+    clip(dir, "in.mov", 0.8, &words(tone))?;
+    for (inputs, route, tolerance) in [
+        (&["in.mov"][..], "--speed 0.5", 0.025),
+        (&["in.mov"], "--speed 0.25", 0.05),
+        (&["in.mov"], "--speed 0.25 --stabilize", 0.05),
+        (&["in.mov", "in.mov"], "--speed 0.25", 0.05),
+        (&["in.mov", "in.mov"], "--speed 0.25 --stabilize", 0.05),
+    ] {
+        println!("{inputs:?} {route}");
+        encode(dir, inputs, &words(route))?;
+        let (picture, sound) = (flashes(dir, "out.mp4")?, samples(dir, "out.mp4")?);
+        assert_eq!(picture.len(), inputs.len(), "{picture:?}");
+        // Slowed down, a tone fades in. It counts from half its volume on.
+        let peak = sound.iter().map(|sample| sample.unsigned_abs()).max();
+        let half = peak.context("no sound")? / 2;
+        for flash in picture {
+            let from = ((flash - 0.5) * RATE as f64) as usize;
+            let tone = sound[from..].iter().position(|s| s.unsigned_abs() > half);
+            let late = tone.context("no tone")? as f64 / RATE as f64 - 0.5;
+            assert!(
+                late.abs() <= tolerance,
+                "flash at {flash}s, tone {late}s later"
+            );
+        }
+        let length = speedy_core::get_video_info(dir.join("out.mp4"))?.video_duration;
+        let after = sound.len() as f64 / RATE as f64 - length.context("no length")?;
+        assert!(after.abs() <= 0.04, "the sound ends {after}s later");
+    }
+    Ok(())
+}
+
 /// Without a filter FFmpeg takes the default picture, which is not the first here
 /// and starts later.
 #[test]
