@@ -22,7 +22,7 @@ use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 use crate::ffmpeg_wrapper::{
-    absolutize, capture, ensure_not_interrupted, is_mp4_family, run, tool,
+    absolutize, count_packets, ensure_not_interrupted, is_mp4_family, run, tool,
 };
 use crate::{FFmpegCommand, RateControl};
 
@@ -82,25 +82,7 @@ fn work_dir(path: &Path) -> Option<&Path> {
 /// container-agnostic and fast — unlike `nb_frames`, which Matroska does not
 /// populate (our stabilization intermediates are `.mkv`).
 pub fn frame_count(path: &Path) -> Option<u64> {
-    let output = capture(
-        tool("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-count_packets",
-                "-show_entries",
-                "stream=nb_read_packets",
-                "-of",
-                "csv=p=0",
-            ])
-            .arg(path),
-    )
-    .ok()?;
-    // Before 9.1 ffprobe prints a stream of MPEG-TS twice.
-    let counts = String::from_utf8_lossy(&output.stdout);
-    counts.lines().next()?.trim().parse().ok()
+    count_packets(path).ok()
 }
 
 /// Pass 1: detect camera motion into a transforms file (`.trf`).

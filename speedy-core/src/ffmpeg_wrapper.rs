@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use regex::Regex;
+use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -270,6 +271,8 @@ pub struct FFmpegCommand {
     /// When set, disable ffmpeg's automatic rotation (`-noautorotate`) on every
     /// input, so footage keeps its stored orientation.
     no_autorotate: bool,
+    /// The film in each input (see [`Probe::film`]). Empty: the first picture.
+    films: Vec<String>,
 }
 
 impl FFmpegCommand {
@@ -302,6 +305,7 @@ impl FFmpegCommand {
             video_only: false,
             working_dir: None,
             no_autorotate: false,
+            films: Vec::new(),
         }
     }
 
@@ -334,13 +338,23 @@ impl FFmpegCommand {
         self
     }
 
+    /// Filter these streams, one for each input, and not the first pictures.
+    pub(crate) fn films(mut self, films: Vec<String>) -> Self {
+        self.films = films;
+        self
+    }
+
+    fn film(&self, input: usize) -> &str {
+        self.films.get(input).map_or("v", String::as_str)
+    }
+
     /// The options with which a probe gets the picture that this command takes
-    /// from a single input: a filter gets the first, else FFmpeg chooses.
-    pub(crate) fn picture_stream(&self) -> &'static [&'static str] {
+    /// from a single input: a filter gets the film, else FFmpeg chooses.
+    pub(crate) fn picture_stream(&self) -> Vec<String> {
         if self.video_filters.is_empty() {
-            &["-an", "-sn", "-dn"]
+            ["-an", "-sn", "-dn"].map(String::from).to_vec()
         } else {
-            FIRST_PICTURE
+            map_film(self.film(0))
         }
     }
 
@@ -763,8 +777,9 @@ impl FFmpegCommand {
                 // start PTS (trimmed sources, MP4 edit lists) can produce gaps
                 // or non-monotonic-timestamp failures.
                 graph.push_str(&format!(
-                    "[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease{pin},\
-                     pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{timing}[v{i}];"
+                    "[{i}:{film}]scale={w}:{h}:force_original_aspect_ratio=decrease{pin},\
+                     pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{timing}[v{i}];",
+                    film = self.film(i)
                 ));
                 if let Some(clip) = audio.get(i) {
                     graph.push_str(&format!("{sound}[a{i}];", sound = clip.stitched(i)));
@@ -810,7 +825,10 @@ impl FFmpegCommand {
             if !self.video_filters.is_empty() {
                 // The trailing format guards against RGB-producing filters (e.g.
                 // lut3d) leaving the output as gbrp, which breaks many encoders.
-                filter_complex.push_str(&format!("[0:v]{video_chain},format={out_fmt}[v]"));
+                filter_complex.push_str(&format!(
+                    "[0:{film}]{video_chain},format={out_fmt}[v]",
+                    film = self.film(0)
+                ));
                 has_video_filters = true;
             }
 
@@ -1039,15 +1057,12 @@ pub fn check_ffmpeg() -> Result<String> {
         .output()
         .context("FFmpeg not found. Please install FFmpeg.")?;
 
-    let version = String::from_utf8_lossy(&output.stdout);
-
-    // Extract version number
-    let version_regex = Regex::new(r"ffmpeg version (\S+)").unwrap();
-    if let Some(caps) = version_regex.captures(&version) {
-        Ok(caps[1].to_string())
-    } else {
-        Ok("unknown".to_string())
-    }
+    // "ffmpeg version 9.1 Copyright (c) ..."
+    let banner = String::from_utf8_lossy(&output.stdout);
+    let version = banner
+        .strip_prefix("ffmpeg version ")
+        .and_then(|rest| rest.split_whitespace().next());
+    Ok(version.unwrap_or("unknown").to_string())
 }
 
 /// Make a path absolute (without requiring it to exist), falling back to the
@@ -1058,113 +1073,111 @@ pub(crate) fn absolutize(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Get video metadata using ffprobe
+/// Get video metadata using ffprobe. The picture is that of the film: the first
+/// video stream that is not a cover picture, or the cover if there is no other.
 pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
-    let output = capture(
-        tool("ffprobe")
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-            ])
-            .arg(absolutize(path.as_ref())),
-    )
-    .context("Failed to run ffprobe")?;
+    Ok(probe(path.as_ref())?.info)
+}
 
-    // ffprobe failed (missing/corrupt file, etc.): don't silently return zeroed
-    // metadata, which would feed a bogus 0x0 / 0fps plan into the pipeline.
-    if !output.status.success() {
-        anyhow::bail!(
-            "ffprobe failed for {path} (exit {code}): {stderr}",
-            path = path.as_ref().display(),
-            code = output
-                .status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".to_string()),
-            stderr = String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
+/// What a clip is, and which of its streams is the film.
+pub(crate) struct Probe {
+    pub info: VideoInfo,
+    /// The film as a stream specifier within the file: its index, or `v` in a
+    /// file without pictures.
+    pub film: String,
+    /// The base rate of the film (`r_frame_rate`), such as `30000/1001`.
+    pub base_rate: Option<String>,
+    /// Its average rate (`avg_frame_rate`).
+    pub average_rate: Option<String>,
+}
 
-    let json = String::from_utf8_lossy(&output.stdout);
-    let probe: serde_json::Value = serde_json::from_str(&json).with_context(|| {
-        format!(
-            "Invalid probe metadata for {path}",
-            path = path.as_ref().display()
-        )
-    })?;
-    let streams = probe["streams"].as_array().context("Missing stream list")?;
-    let first_stream = |kind| {
-        streams
-            .iter()
-            .find(|s| s["codec_type"].as_str() == Some(kind))
-    };
-    let video = first_stream("video");
-    let audio = first_stream("audio");
+pub(crate) fn probe(path: &Path) -> Result<Probe> {
+    let json = probe_json(path, &["-show_format"])?;
+    let film = film_of(&json);
+    let audio = streams(&json, "audio").next();
 
-    // Keep the legacy extraction for fields unrelated to stream timing.
-    let duration_regex = Regex::new(r#""duration":\s*"(\d+\.\d+)""#).unwrap();
-    let width_regex = Regex::new(r#""width":\s*(\d+)"#).unwrap();
-    let height_regex = Regex::new(r#""height":\s*(\d+)"#).unwrap();
-    let fps_regex = Regex::new(r#""r_frame_rate":\s*"(\d+)/(\d+)""#).unwrap();
-    let rotation_regex = Regex::new(r#""rotation":\s*(-?\d+)"#).unwrap();
-    let color_space_regex = Regex::new(r#""color_space":\s*"([^"]+)""#).unwrap();
-    let color_range_regex = Regex::new(r#""color_range":\s*"([^"]+)""#).unwrap();
+    let size = |key| film.and_then(|s| u32::try_from(s[key].as_u64()?).ok());
+    let tag = |key| film.and_then(|s| Some(s[key].as_str()?.to_string()));
+    let rate = |key| tag(key).filter(|rate| rate_value(rate).is_some());
+    let base_rate = rate("r_frame_rate");
+    let rotation = film
+        .and_then(|s| s["side_data_list"].as_array())
+        .and_then(|list| list.iter().find_map(|data| data["rotation"].as_i64()));
 
-    let duration = duration_regex
-        .captures(&json)
-        .and_then(|c| c[1].parse().ok())
-        .unwrap_or(0.0);
-
-    let width = width_regex
-        .captures(&json)
-        .and_then(|c| c[1].parse().ok())
-        .unwrap_or(0);
-
-    let height = height_regex
-        .captures(&json)
-        .and_then(|c| c[1].parse().ok())
-        .unwrap_or(0);
-
-    let fps = fps_regex
-        .captures(&json)
-        .and_then(|c| {
-            let num: f64 = c[1].parse().ok()?;
-            let den: f64 = c[2].parse().ok()?;
-            Some(num / den)
-        })
-        .unwrap_or(0.0);
-
-    let rotation = rotation_regex
-        .captures(&json)
-        .and_then(|c| c[1].parse().ok())
-        .unwrap_or(0);
-
-    let color_space = color_space_regex.captures(&json).map(|c| c[1].to_string());
-    let color_range = color_range_regex.captures(&json).map(|c| c[1].to_string());
-    let video_start = video.and_then(|s| seconds(&s["start_time"]));
-    let audio_start = audio.and_then(|s| seconds(&s["start_time"]));
-
-    Ok(VideoInfo {
-        duration,
-        width,
-        height,
-        fps,
-        rotation,
-        has_audio: audio.is_some(),
-        video_start,
-        video_duration: video.and_then(stream_duration),
-        audio_start,
-        audio_duration: audio.and_then(stream_duration),
-        color_space,
-        color_range,
+    Ok(Probe {
+        info: VideoInfo {
+            duration: seconds(&json["format"]["duration"]).unwrap_or(0.0),
+            width: size("width").unwrap_or(0),
+            height: size("height").unwrap_or(0),
+            fps: base_rate.as_deref().and_then(rate_value).unwrap_or(0.0),
+            rotation: rotation.and_then(|r| r.try_into().ok()).unwrap_or(0),
+            has_audio: audio.is_some(),
+            video_start: film.and_then(|s| seconds(&s["start_time"])),
+            video_duration: film.and_then(stream_duration),
+            audio_start: audio.and_then(|s| seconds(&s["start_time"])),
+            audio_duration: audio.and_then(stream_duration),
+            color_space: tag("color_space"),
+            color_range: tag("color_range"),
+        },
+        film: film
+            .and_then(|s| s["index"].as_u64())
+            .map_or("v".to_string(), |index| index.to_string()),
+        base_rate,
+        average_rate: rate("avg_frame_rate"),
     })
 }
 
-fn seconds(value: &serde_json::Value) -> Option<f64> {
+/// The streams of a file as `ffprobe` sees them, and what `options` add.
+fn probe_json(path: &Path, options: &[&str]) -> Result<Value> {
+    let output = capture(
+        tool("ffprobe")
+            .args(["-v", "error", "-of", "json", "-show_streams"])
+            .args(options)
+            .arg(absolutize(path)),
+    )
+    .context("Failed to run ffprobe")?;
+    // Do not go on with zeros for a missing or damaged file.
+    ensure!(
+        output.status.success(),
+        "ffprobe failed for {path} ({status}): {stderr}",
+        path = path.display(),
+        status = output.status,
+        stderr = String::from_utf8_lossy(&output.stderr).trim()
+    );
+    serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("Invalid probe metadata for {path}", path = path.display()))
+}
+
+fn streams<'a>(json: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    let streams = json["streams"].as_array().into_iter().flatten();
+    streams.filter(move |stream| stream["codec_type"] == kind)
+}
+
+/// The film: the first video stream that is not a cover picture, which FFmpeg
+/// calls an attached one. A file with nothing else has that as its film.
+fn film_of(json: &Value) -> Option<&Value> {
+    streams(json, "video")
+        .find(|stream| stream["disposition"]["attached_pic"] != 1)
+        .or_else(|| streams(json, "video").next())
+}
+
+/// Count the packets of the film, which reads the whole file.
+pub(crate) fn count_packets(path: &Path) -> Result<u64> {
+    let json = probe_json(path, &["-select_streams", "v", "-count_packets"])?;
+    film_of(&json)
+        .and_then(|film| film["nb_read_packets"].as_str()?.parse().ok())
+        .with_context(|| format!("No frames in {path}", path = path.display()))
+}
+
+/// The value of a frame rate as FFmpeg writes it (`30000/1001` or `29.97`), or
+/// `None` if it is malformed or not positive: `fps=0` would be invalid.
+pub(crate) fn rate_value(rate: &str) -> Option<f64> {
+    let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
+    let positive = |s: &str| s.trim().parse::<f64>().ok().filter(|&v| v > 0.0);
+    Some(positive(num)? / positive(den)?)
+}
+
+fn seconds(value: &Value) -> Option<f64> {
     value
         .as_str()?
         .parse::<f64>()
@@ -1174,18 +1187,22 @@ fn seconds(value: &serde_json::Value) -> Option<f64> {
 
 /// The length the container gives the stream. A Matroska `DURATION` tag does not
 /// count: some programs write the length there, others the time of the end.
-fn stream_duration(stream: &serde_json::Value) -> Option<f64> {
+fn stream_duration(stream: &Value) -> Option<f64> {
     seconds(&stream["duration"]).filter(|&d| d > 0.0)
 }
 
-pub(crate) const FIRST_PICTURE: &[&str] = &["-map", "0:v:0"];
+/// The options that choose the film (see [`Probe::film`]).
+pub(crate) fn map_film(film: &str) -> Vec<String> {
+    vec!["-map".to_string(), format!("0:{film}")]
+}
 
 /// The timestamp of the first picture that can be decoded. The start time of the
 /// stream does not tell: a recording can begin between two keyframes. `stream`
 /// are the options that choose the stream.
-pub(crate) fn first_picture(path: &Path, stream: &[&str]) -> Result<f64> {
-    let first = ["-frames:v", "1", "-enc_time_base:v", "1:90000"];
-    first_timestamp(path, &[stream, &first].concat())
+pub(crate) fn first_picture(path: &Path, stream: &[String]) -> Result<f64> {
+    let mut options: Vec<_> = stream.iter().map(String::as_str).collect();
+    options.extend(["-frames:v", "1", "-enc_time_base:v", "1:90000"]);
+    first_timestamp(path, &options)
 }
 
 /// The timestamp of the first sound. Fails if the first part of the track cannot
@@ -1216,14 +1233,18 @@ fn first_timestamp(path: &Path, options: &[&str]) -> Result<f64> {
 
 /// Find the start and the length of the picture when the container provides no
 /// stream duration. Read packet timestamps without decoding video.
-pub(crate) fn video_span_from_packets(path: &Path, frame_duration: f64) -> Result<(f64, f64)> {
+pub(crate) fn video_span_from_packets(
+    path: &Path,
+    film: &str,
+    frame_duration: f64,
+) -> Result<(f64, f64)> {
     let output = capture(
         tool("ffprobe")
             .args([
                 "-v",
                 "error",
                 "-select_streams",
-                "v:0",
+                film,
                 "-show_entries",
                 "packet=pts_time,duration_time",
                 "-of",
