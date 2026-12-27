@@ -23,7 +23,7 @@ or if there is no release yet, [build Speedy](#build-it-yourself).
 
 | System | File | FFmpeg |
 | --- | --- | --- |
-| Linux (x86-64) | `speedy-linux-x86_64-static.tar.gz` | `sudo apt install ffmpeg` |
+| Linux (x86-64) | `speedy-linux-x86_64-static.tar.gz` | your package manager, such as `sudo apt install ffmpeg` |
 | macOS, Apple silicon | `speedy-macos-aarch64.tar.gz` | `brew install ffmpeg-full` |
 | macOS, Intel | `speedy-macos-x86_64.tar.gz` | builds on [ffmpeg.org](https://ffmpeg.org/download.html) |
 | Windows (x86-64) | `speedy-windows-x86_64.zip` | `winget install Gyan.FFmpeg` |
@@ -31,29 +31,35 @@ or if there is no release yet, [build Speedy](#build-it-yourself).
 Homebrew does not put `ffmpeg-full` on `PATH`; add the `bin` folder in
 `brew --prefix ffmpeg-full`. Its plain `ffmpeg` works too, without `--stabilize`.
 
-Check, unpack and start it in the download folder. On Linux and macOS:
+Check, unpack and start it in the download folder. On Linux and macOS (for
+Intel, `x86_64` instead of `aarch64`):
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS   # macOS: shasum -a 256 instead of sha256sum
-tar xzf speedy-*.tar.gz
-cd speedy-*/
-./speedy --version
+# Linux
+sha256sum --check --ignore-missing SHA256SUMS &&
+  tar xzf speedy-linux-x86_64-static.tar.gz &&
+  ./speedy-linux-x86_64-static/speedy --version
+# macOS
+shasum -a 256 --check --ignore-missing SHA256SUMS &&
+  tar xzf speedy-macos-aarch64.tar.gz && ./speedy-macos-aarch64/speedy --version
 ```
 
-On Windows, in PowerShell, where the first line has to print `True`:
+On Windows, in PowerShell:
 
 ```powershell
-(Get-FileHash speedy-windows-x86_64.zip).Hash -eq (-split (Select-String windows SHA256SUMS).Line)[0]
-Expand-Archive speedy-windows-x86_64.zip -DestinationPath .
-.\speedy-windows-x86_64\speedy.exe --version
+$zip = "speedy-windows-x86_64.zip"
+if ((Get-FileHash $zip).Hash -eq (-split (Select-String windows SHA256SUMS).Line)[0]) {
+  Expand-Archive $zip -DestinationPath .
+  .\speedy-windows-x86_64\speedy.exe --version
+} else { "Wrong checksum: do not use this file" }
 ```
 
-The programs are not signed, so the system may stop them. If the checksum is
-right, go on like this:
+The programs are not signed by a known publisher, so the system may stop them.
+If the checksum is right, go on like this:
 
 - **macOS** says that Apple could not verify `speedy`. Choose *Done*, then *Open
   Anyway* in System Settings > Privacy & Security, or run
-  `xattr -d com.apple.quarantine speedy`.
+  `xattr -d com.apple.quarantine speedy-macos-*/speedy`.
 - **Windows** says "Windows protected your PC". Choose *More info*, then *Run
   anyway*.
 
@@ -63,10 +69,12 @@ Move the program to a folder on `PATH` to call it as `speedy`, as below.
 
 ```bash
 cargo install --locked --git https://github.com/douglaz/speedy speedy-cli   # Rust 1.88 or later
-nix build github:douglaz/speedy     # the static Linux binary: result/bin/speedy
+nix build github:douglaz/speedy     # with flakes on; the static Linux binary: result/bin/speedy
 ```
 
 ## Examples
+
+These are for Bash. In PowerShell, write a command on one line, without the `\`.
 
 ```bash
 # Double the speed, with corrected audio pitch, and apply your own LUT
@@ -153,9 +161,9 @@ run.
 
 ## HDR output
 
-**DJI D-Log input is delivered as HDR by default**: Rec.2100 HLG in 10-bit HEVC,
-ready for a YouTube HDR upload, graded through ACES. Pass `--output-color rec709`
-for a standard-range file instead.
+**With `--input-color dji-dlog` and no preset, the output is HDR by default**:
+Rec.2100 HLG in 10-bit HEVC, ready for a YouTube HDR upload, graded through ACES.
+Pass `--output-color rec709` for a standard-range file instead.
 
 HDR needs an FFmpeg 8 build with OpenColorIO 2.5 (the `ocio` filter) and
 `zscale`. Most packaged builds lack `ocio`, but the Nix shell of this repository
@@ -187,5 +195,6 @@ The command is in [`speedy-cli/`](speedy-cli/src/main.rs), DJI's LUTs are in
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The libraries
-in the released programs have their own: see `THIRD-PARTY-LICENSES` next to them.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. That does not
+cover DJI's LUTs, which belong to DJI, nor the libraries in the released
+programs: see `THIRD-PARTY-LICENSES` next to them.

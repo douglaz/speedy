@@ -11,9 +11,9 @@ speed changes, clip stitching, color grading, HDR delivery and stabilization.
 
 Known limits:
 
-- DJI D-Log input is delivered as HDR by default. That needs an FFmpeg 8 build
-  with OpenColorIO, which most packaged builds lack. `--output-color rec709`
-  makes a standard-range file with any supported FFmpeg.
+- With `--input-color dji-dlog` and no preset, the output is HDR by default. That
+  needs an FFmpeg 8 build with OpenColorIO, which most packaged builds lack. Add
+  `--output-color rec709` for a standard-range file, which does not need it.
 - At half speed and slower, the sound is early, often by a tenth of a second or
   more.
 - Stabilization needs an FFmpeg with libvidstab, and works in 8 bits and Rec.709
