@@ -15,8 +15,9 @@ VideoProcessor::new("dlog.mp4", "hdr.mp4")
 ```
 
 This example needs an FFmpeg with the `ocio` filter, which most packaged builds
-lack: see [HDR output](../README.md#hdr-output). Without the two color lines any
-FFmpeg from 4.3 on will do.
+lack: see [HDR output](../README.md#hdr-output). Without the two color lines,
+FFmpeg 4.3 or later with the `libx264` encoder is enough, which most builds have.
+`ffmpeg` and `ffprobe` must both be on `PATH`.
 
 The library always defaults to Rec.709, so ask for HDR explicitly. Use
 `VideoProcessor::new_multi` to stitch clips.
