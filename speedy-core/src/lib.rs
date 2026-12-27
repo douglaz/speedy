@@ -13,6 +13,7 @@
 pub mod color;
 pub mod ffmpeg_wrapper;
 pub mod presets;
+mod progress;
 pub mod stabilize;
 pub mod video_processor;
 
@@ -24,4 +25,5 @@ pub use ffmpeg_wrapper::{
     FFmpegCommand, RateControl, VideoInfo, check_ffmpeg, get_video_info, interrupt_flag,
 };
 pub use presets::Preset;
+pub use progress::beside_progress_bar;
 pub use video_processor::{ProbedInputs, VideoProcessor, is_output_temp};

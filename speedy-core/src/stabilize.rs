@@ -18,11 +18,12 @@
 //! concatenation) lives in [`crate::video_processor`]; it relies on these
 //! primitives so that smoothing never crosses a hard cut between clips.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
 use crate::ffmpeg_wrapper::{
-    absolutize, capture, ensure_not_interrupted, is_mp4_family, run, tool,
+    Length, PROGRESS, absolutize, count_packets, ensure_not_interrupted, follow, is_mp4_family,
+    map_film, probe, tool,
 };
 use crate::{FFmpegCommand, RateControl};
 
@@ -82,25 +83,7 @@ fn work_dir(path: &Path) -> Option<&Path> {
 /// container-agnostic and fast — unlike `nb_frames`, which Matroska does not
 /// populate (our stabilization intermediates are `.mkv`).
 pub fn frame_count(path: &Path) -> Option<u64> {
-    let output = capture(
-        tool("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-count_packets",
-                "-show_entries",
-                "stream=nb_read_packets",
-                "-of",
-                "csv=p=0",
-            ])
-            .arg(path),
-    )
-    .ok()?;
-    // Before 9.1 ffprobe prints a stream of MPEG-TS twice.
-    let counts = String::from_utf8_lossy(&output.stdout);
-    counts.lines().next()?.trim().parse().ok()
+    count_packets(path).ok()
 }
 
 /// Pass 1: detect camera motion into a transforms file (`.trf`).
@@ -108,6 +91,17 @@ pub fn frame_count(path: &Path) -> Option<u64> {
 /// Detection runs on a brightness-normalized copy so exposure changes do not
 /// register as motion. Retried until the `.trf` is written non-empty.
 pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -> Result<()> {
+    detect_with(input, trf, params, attempts, |_, _| {})
+}
+
+/// [`detect`] with a callback as that of [`FFmpegCommand::execute`].
+pub(crate) fn detect_with(
+    input: &Path,
+    trf: &Path,
+    params: &VidstabParams,
+    attempts: u32,
+    progress: impl Fn(f64, String) + Clone + Send + 'static,
+) -> Result<()> {
     // Reference the .trf by filename and run from its directory, so an absolute
     // path with colons/backslashes (e.g. a Windows temp dir) never reaches the
     // filtergraph parser (which mis-parses such paths even when escaped/quoted).
@@ -123,6 +117,8 @@ pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -
     // Absolutize input now: ffmpeg runs from the .trf directory below, so a
     // relative input would otherwise resolve against that, not the caller's cwd.
     let input_abs = absolutize(input);
+    let film = map_film(&probe(&input_abs)?.film);
+    let mut reason = anyhow!("no motion data was written");
     for attempt in 1..=attempts {
         if let Err(e) = std::fs::remove_file(trf)
             && trf.exists()
@@ -134,25 +130,33 @@ pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -
             command.current_dir(dir);
         }
         command
-            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args(["-y", "-hide_banner"])
+            .args(PROGRESS)
             .arg("-i")
             .arg(&input_abs)
+            .args(&film)
             .args(["-vf", &vf, "-f", "null", "-"]);
-        let status = run(&mut command);
+        let length = Length::Inputs {
+            count: 1,
+            speed: 1.0,
+        };
+        let ran = follow(&mut command, length, progress.clone());
         ensure_not_interrupted()?;
         let wrote = trf.metadata().map(|m| m.len() > 0).unwrap_or(false);
-        if matches!(&status, Ok(s) if s.success()) && wrote {
-            return Ok(());
+        match ran {
+            Ok(()) if wrote => return Ok(()),
+            Ok(()) => {}
+            Err(e) => reason = e,
         }
         log::warn!(
             "vidstabdetect attempt {attempt}/{attempts} failed for {path}; retrying",
             path = input.display()
         );
     }
-    bail!(
+    Err(reason.context(format!(
         "vidstabdetect failed for {path} after {attempts} attempts",
         path = input.display()
-    );
+    )))
 }
 
 /// Pass 2: warp the frames with the detected transforms and encode.
@@ -167,9 +171,23 @@ pub fn transform(
     params: &VidstabParams,
     attempts: u32,
 ) -> Result<()> {
+    transform_with(input, output, trf, enc, params, attempts, |_, _| {})
+}
+
+/// [`transform`] with a callback as that of [`FFmpegCommand::execute`].
+pub(crate) fn transform_with(
+    input: &Path,
+    output: &Path,
+    trf: &Path,
+    enc: &EncodeOpts,
+    params: &VidstabParams,
+    attempts: u32,
+    progress: impl Fn(f64, String) + Clone + Send + 'static,
+) -> Result<()> {
     // Absolutize input/output now: ffmpeg runs from the .trf directory below,
     // so relative paths would otherwise resolve against that, not the cwd.
     let input_abs = absolutize(input);
+    let film = probe(&input_abs)?.film;
     let want = frame_count(&input_abs);
     // optzoom=1 crops just enough to hide the stabilization borders; the unsharp
     // counters the softening introduced by the warp interpolation. The trailing
@@ -188,9 +206,11 @@ pub fn transform(
         smoothing = params.smoothing,
     );
     let output_abs = absolutize(output);
+    let mut reason = anyhow!("the output is not complete");
     for attempt in 1..=attempts {
         let mut cmd = FFmpegCommand::new(&input_abs, &output_abs)
             .video_filter(&vf)
+            .films(vec![film.clone()])
             .video_codec(enc.codec)
             .rate_control(enc.rate)
             .video_only()
@@ -201,7 +221,7 @@ pub fn transform(
         if let Some(threads) = enc.threads {
             cmd = cmd.threads(threads);
         }
-        let ran = cmd.execute(|_, _| {});
+        let ran = cmd.execute(progress.clone());
         let got = frame_count(&output_abs);
         ensure_not_interrupted()?;
         if ran.is_ok() && want.is_some() && got == want {
@@ -211,11 +231,14 @@ pub fn transform(
             "vidstabtransform attempt {attempt}/{attempts} for {path}: expected {want:?} frames, got {got:?}; retrying",
             path = input.display()
         );
+        if let Err(e) = ran {
+            reason = e;
+        }
     }
-    bail!(
+    Err(reason.context(format!(
         "vidstabtransform failed for {path} after {attempts} attempts",
         path = input.display()
-    );
+    )))
 }
 
 /// Concatenate already-encoded segments (same codec/params) without re-encoding,
@@ -227,6 +250,17 @@ pub fn transform(
 /// in that same per-run temp dir, so concurrent runs don't share it. The output
 /// is absolutized so the working-directory change can't redirect it.
 pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
+    concat_with(segments, output, 0.0, |_, _| {})
+}
+
+/// [`concat`] with a callback as that of [`FFmpegCommand::execute`], for an
+/// output of `total` seconds, or 0 if that is unknown.
+pub(crate) fn concat_with(
+    segments: &[PathBuf],
+    output: &Path,
+    total: f64,
+    progress: impl Fn(f64, String) + Send + 'static,
+) -> Result<()> {
     if segments.is_empty() {
         bail!("no segments to concat");
     }
@@ -246,11 +280,9 @@ pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
 
     let output_abs = absolutize(output);
     let mut cmd = tool("ffmpeg");
-    cmd.current_dir(dir).args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
+    cmd.current_dir(dir)
+        .args(["-y", "-hide_banner", "-loglevel", "error"]);
+    cmd.args(PROGRESS).args([
         "-f",
         "concat",
         "-safe",
@@ -264,17 +296,14 @@ pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
     if is_mp4_family(&output_abs) {
         cmd.args(["-movflags", "+faststart"]);
     }
-    let status = run(cmd.arg(&output_abs));
+    let joined = follow(cmd.arg(&output_abs), Length::Seconds(total), progress);
     if let Err(e) = std::fs::remove_file(&list) {
         log::debug!(
             "could not remove concat list {list}: {e}",
             list = list.display()
         );
     }
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        other => bail!("concat failed: {other:?}"),
-    }
+    joined.context("concat failed")
 }
 
 #[cfg(test)]

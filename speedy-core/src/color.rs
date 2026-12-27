@@ -380,6 +380,7 @@ pub(crate) fn hdr_filters(
 pub fn ensure_ocio_filter() -> Result<()> {
     let output = tool("ffmpeg")
         .args(["-hide_banner", "-filters"])
+        .stderr(std::process::Stdio::null())
         .output()
         .context("Failed to run ffmpeg to list its filters")?;
     check_filter_listing(&String::from_utf8_lossy(&output.stdout))

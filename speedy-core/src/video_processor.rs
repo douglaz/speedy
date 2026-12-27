@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail, ensure};
-use indicatif::{ProgressBar, ProgressStyle};
 use std::fs::{Metadata, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -7,9 +6,10 @@ use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{
-    FIRST_PICTURE, StitchAudio, absolutize, add_sound, capture, ensure_not_interrupted,
-    first_picture, first_sound, tool, video_span_from_packets,
+    Probe, StitchAudio, absolutize, add_sound, ensure_not_interrupted, first_picture, first_sound,
+    map_film, probe, rate_value, video_span_from_packets,
 };
+use crate::progress::Bar;
 use crate::stabilize::{self, VidstabParams};
 use crate::{
     ColorPipeline, FFmpegCommand, InputColor, LutSpace, OutputColor, RateControl, VideoInfo,
@@ -582,12 +582,12 @@ impl VideoProcessor {
         }
 
         log::info!("Analyzing input video...");
-        let infos = self
+        let probes = self
             .inputs
             .iter()
-            .map(get_video_info)
+            .map(|path| probe(path))
             .collect::<Result<Vec<_>>>()?;
-        let info = &infos[0];
+        let info = &probes[0].info;
         log::info!(
             "Video info: {}x{}, {:.2} fps, {:.2}s duration, rotation: {}°, audio: {}",
             info.width,
@@ -610,11 +610,17 @@ impl VideoProcessor {
 
         // Stabilization needs a different pipeline (per-clip, two-pass vidstab),
         // so route it out before building the single stitch/grade command.
-        if self.stabilize {
-            self.encode_stabilized(&infos, profile_lut, &encoded)?;
+        let bar = if self.stabilize {
+            let sound = probes.iter().any(|clip| clip.info.has_audio);
+            let steps = 3 * probes.len() + usize::from(probes.len() > 1) + usize::from(sound);
+            let bar = Bar::new(steps)?;
+            self.encode_stabilized(&probes, profile_lut, &encoded, &bar)?;
+            bar
         } else {
-            self.encode(infos, profile_lut, &encoded)?;
-        }
+            let bar = Bar::new(1)?;
+            self.encode(probes, profile_lut, &encoded, &bar)?;
+            bar
+        };
         ensure_not_interrupted()?;
         if let Err(e) = self.publish(&encoded) {
             // Hours of work, maybe: leave it to the user, not to the clean-up.
@@ -625,6 +631,7 @@ impl VideoProcessor {
                 kept = encoded.display()
             )));
         }
+        bar.finish();
         if let Err(e) = staging.close() {
             log::warn!("Could not remove the temporary directory: {e}");
         }
@@ -638,16 +645,17 @@ impl VideoProcessor {
     /// must not stop a stitch: if it fails with sound, it is made without.
     fn encode(
         &self,
-        mut infos: Vec<VideoInfo>,
+        mut probes: Vec<Probe>,
         profile_lut: Option<&Path>,
         output: &Path,
+        bar: &Bar,
     ) -> Result<()> {
-        let has_sound = |infos: &[VideoInfo]| infos.iter().any(|info| info.has_audio);
-        if infos.len() > 1 && has_sound(&infos) {
-            let result = self.prepare_stitch_audio(&mut infos).and_then(|()| {
-                let sound = has_sound(&infos);
+        let has_sound = |probes: &[Probe]| probes.iter().any(|clip| clip.info.has_audio);
+        if probes.len() > 1 && has_sound(&probes) {
+            let result = self.prepare_stitch_audio(&mut probes).and_then(|()| {
+                let sound = has_sound(&probes);
                 if sound {
-                    self.encode_once(infos.clone(), profile_lut, output)?;
+                    self.encode_once(&probes, profile_lut, output, bar)?;
                 }
                 Ok(sound)
             });
@@ -657,75 +665,51 @@ impl VideoProcessor {
                 Err(e) => {
                     ensure_not_interrupted()?;
                     log::warn!("Stitching with sound failed; stitching without it: {e:#}");
-                    infos.iter_mut().for_each(|info| info.has_audio = false);
+                    bar.restart();
+                    probes
+                        .iter_mut()
+                        .for_each(|clip| clip.info.has_audio = false);
                 }
             }
         }
-        self.encode_once(infos, profile_lut, output)
+        self.encode_once(&probes, profile_lut, output, bar)
     }
 
     fn encode_once(
         &self,
-        infos: Vec<VideoInfo>,
+        probes: &[Probe],
         profile_lut: Option<&Path>,
         output: &Path,
+        bar: &Bar,
     ) -> Result<()> {
-        let info = &infos[0];
-        // Probe the first video stream's frame rate specifically, so a file
-        // whose first stream is audio/data does not feed a bogus fps into
-        // the concat graph.
-        let stitch_fps = if infos.len() > 1 {
-            probe_video_fps(&self.inputs[0], info.fps)
-        } else {
-            String::new()
-        };
-        let target_fps = self.resolve_target_fps(info)?;
         let cmd = self
             .plan(&ProbedInputs {
-                infos,
-                stitch_fps,
-                target_fps,
+                infos: probes.iter().map(|clip| clip.info.clone()).collect(),
+                stitch_fps: base_rate(&probes[0]),
+                target_fps: self.resolve_target_fps(&probes[0])?,
                 profile_lut: profile_lut.map(Path::to_path_buf),
             })?
+            .films(probes.iter().map(|clip| clip.film.clone()).collect())
             .output(output);
 
-        // Set up progress bar
-        let pb = ProgressBar::new(100);
-        pb.set_style(
-            ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}% {msg}")
-                .unwrap()
-                .progress_chars("#>-"),
-        );
-
-        // Execute FFmpeg with progress tracking
-        let pb_clone = pb.clone();
-        cmd.execute(move |progress, message| {
-            pb_clone.set_position(progress as u64);
-            if progress >= 100.0 {
-                pb_clone.finish_with_message("Processing complete!");
-            } else {
-                pb_clone.set_message(message);
-            }
-        })
+        cmd.execute(bar.step("Processing"))
     }
 
     /// Complete what the probe says about the sound and the picture of stitched
     /// clips. A clip whose sound cannot be used becomes silent, with a warning.
-    fn prepare_stitch_audio(&self, infos: &mut [VideoInfo]) -> Result<()> {
-        for (path, info) in self.inputs.iter().zip(infos) {
+    fn prepare_stitch_audio(&self, probes: &mut [Probe]) -> Result<()> {
+        for (path, Probe { info, film, .. }) in self.inputs.iter().zip(probes) {
             let duration = match info.video_duration {
                 Some(duration) => duration,
                 None => {
-                    let fps = probe_video_fps(path, info.fps);
-                    let frame_duration = fps_string_value(&fps).map_or(0.0, f64::recip);
-                    let (start, duration) = video_span_from_packets(path, frame_duration)?;
+                    let frame_duration = if info.fps > 0.0 { 1.0 / info.fps } else { 0.0 };
+                    let (start, duration) = video_span_from_packets(path, film, frame_duration)?;
                     // The reported start can be later than the earliest packet.
                     info.video_start = Some(start);
                     duration
                 }
             };
-            let picture = start_of_picture(path, FIRST_PICTURE)?;
+            let picture = start_of_picture(path, &map_film(film))?;
             // The picture is shorter by what cannot be decoded, with sound or without.
             let lost = picture - info.video_start.unwrap_or(picture);
             info.video_duration = Some(duration - lost.max(0.0));
@@ -850,7 +834,7 @@ impl VideoProcessor {
 
         let stitch_plan = if self.inputs.len() > 1 {
             let infos = &probed.infos;
-            let total: f64 = infos.iter().map(|i| i.duration).sum();
+            let total = total_length(infos);
             let (width, height) = common_dimensions(infos, self.auto_rotate);
             log::info!(
                 "Stitching {} clips ({total:.2}s total) at {width}x{height} into {:?}",
@@ -877,13 +861,12 @@ impl VideoProcessor {
         .overwrite()
         .preserve_metadata();
 
-        if let Some((width, height, total)) = stitch_plan {
-            cmd = cmd
-                .concat_normalize(width, height, &probed.stitch_fps)
-                .total_duration(total);
+        let length = stitch_plan.map_or(info.duration, |(_, _, total)| total);
+        cmd = cmd.total_duration(length / self.speed_multiplier);
+        if let Some((width, height, _)) = stitch_plan {
+            cmd = cmd.concat_normalize(width, height, &probed.stitch_fps);
             if has_audio {
-                let fps =
-                    fps_string_value(&probed.stitch_fps).context("Invalid stitch frame rate")?;
+                let fps = rate_value(&probed.stitch_fps).context("Invalid stitch frame rate")?;
                 let clips = self
                     .inputs
                     .iter()
@@ -1011,23 +994,23 @@ impl VideoProcessor {
     /// Resolve the decimation target frame rate for a speed change. `None` when
     /// the speed is unchanged or the source fps cannot be determined. Errors on
     /// an explicit but invalid `--output-fps`.
-    fn resolve_target_fps(&self, info: &crate::VideoInfo) -> Result<Option<String>> {
+    fn resolve_target_fps(&self, clip: &Probe) -> Result<Option<String>> {
         if self.speed_multiplier == 1.0 {
             return Ok(None);
         }
         let target = match &self.output_fps {
             Some(fps) => {
-                if fps_string_value(fps).is_none() {
+                if rate_value(fps).is_none() {
                     anyhow::bail!(
                         "Invalid --output-fps {fps:?}; expected a positive number like \"30\" or \"30000/1001\""
                     );
                 }
                 Some(fps.clone())
             }
-            None => {
-                let probed = probe_target_fps(&self.inputs[0], info.fps);
-                fps_string_value(&probed).map(|_| probed)
-            }
+            // The average rate is the real one of a recording with a variable
+            // frame rate. The base rate can be far higher there, which would
+            // keep too many frames after a speed-up.
+            None => clip.average_rate.clone().or(clip.base_rate.clone()),
         };
         Ok(target)
     }
@@ -1143,9 +1126,10 @@ impl VideoProcessor {
     /// finished, and must not stop the run: if it fails, the picture stays.
     fn encode_stabilized(
         &self,
-        infos: &[VideoInfo],
+        probes: &[Probe],
         profile_lut: Option<&Path>,
         output: &Path,
+        bar: &Bar,
     ) -> Result<()> {
         if self.hw_accel {
             log::warn!(
@@ -1156,7 +1140,7 @@ impl VideoProcessor {
         if let Some(smoothing) = self.stabilize_smoothing {
             params.smoothing = smoothing;
         }
-        let target_fps = self.resolve_target_fps(&infos[0])?;
+        let target_fps = self.resolve_target_fps(&probes[0])?;
         // Final-encode settings, mirrored so --quality/--bitrate/--threads
         // are honored.
         let enc = stabilize::EncodeOpts {
@@ -1176,19 +1160,18 @@ impl VideoProcessor {
 
         // Stitched segments get a common size and frame rate, so the
         // stream-copy concat sees matching frames and time bases.
+        let infos: Vec<_> = probes.iter().map(|clip| clip.info.clone()).collect();
         let stitch = (infos.len() > 1).then(|| {
-            (
-                common_dimensions(infos, self.auto_rotate),
-                probe_video_fps(&self.inputs[0], infos[0].fps),
-            )
+            let size = common_dimensions(&infos, self.auto_rotate);
+            (size, base_rate(&probes[0]))
         });
         let mut segments = Vec::with_capacity(infos.len());
-        let mut stream = FIRST_PICTURE;
-        for (i, clip) in self.inputs.iter().enumerate() {
+        let mut streams = Vec::with_capacity(infos.len());
+        let total = infos.len();
+        for (i, (clip, Probe { film, .. })) in self.inputs.iter().zip(probes).enumerate() {
             log::info!(
                 "Clip {n}/{total}: grade + stabilize (two-pass vidstab, smoothing={smoothing})",
                 n = i + 1,
-                total = infos.len(),
                 smoothing = params.smoothing
             );
             // Matroska intermediates accept every codec speedy supports (incl.
@@ -1197,6 +1180,8 @@ impl VideoProcessor {
             let mut cmd = FFmpegCommand::new(absolutize(clip), &graded)
                 .video_codec(enc.codec)
                 .rate_control(inter_rate)
+                .films(vec![film.clone()])
+                .total_duration(total_length(&infos[i..=i]) / self.speed_multiplier)
                 .video_only()
                 .overwrite();
             if let Some(((width, height), fps)) = &stitch {
@@ -1206,24 +1191,34 @@ impl VideoProcessor {
                 cmd = cmd.threads(threads);
             }
             let cmd = self.apply_grade(cmd, false, target_fps.as_deref(), profile_lut);
-            if stitch.is_none() {
-                stream = cmd.picture_stream();
-            }
-            cmd.execute(|_, _| {})?;
+            streams.push(cmd.picture_stream());
+            let step = |name| bar.step(&format!("{n}/{total} {name}", n = i + 1));
+            cmd.execute(step("grading"))?;
             let trf = tmp.path().join(format!("t_{i}.trf"));
-            stabilize::detect(&graded, &trf, &params, RETRY_ATTEMPTS)?;
+            let progress = step("analyzing");
+            stabilize::detect_with(&graded, &trf, &params, RETRY_ATTEMPTS, progress)?;
             let stabilized = match stitch {
                 Some(_) => tmp.path().join(format!("stab_{i}.mkv")),
                 None => output.to_path_buf(),
             };
-            stabilize::transform(&graded, &stabilized, &trf, &enc, &params, RETRY_ATTEMPTS)?;
+            let progress = step("steadying");
+            stabilize::transform_with(
+                &graded,
+                &stabilized,
+                &trf,
+                &enc,
+                &params,
+                RETRY_ATTEMPTS,
+                progress,
+            )?;
             segments.push(stabilized);
         }
         if stitch.is_some() {
-            stabilize::concat(&segments, output)?;
+            let total = total_length(&infos) / self.speed_multiplier;
+            stabilize::concat_with(&segments, output, total, bar.step("Joining clips"))?;
         }
         if infos.iter().any(|clip| clip.has_audio)
-            && let Err(e) = self.add_stabilized_sound(infos.to_vec(), stream, &segments, output)
+            && let Err(e) = self.add_stabilized_sound(infos, &streams, &segments, output, bar)
         {
             ensure_not_interrupted()?;
             log::warn!("Adding the sound failed; the video will be silent: {e:#}");
@@ -1233,13 +1228,14 @@ impl VideoProcessor {
 
     /// Replace the finished `picture` with one that has the sound of the clips.
     /// `segments` are the parts it was made of, one for each clip, from the
-    /// pictures that `stream` chooses.
+    /// pictures that `streams` choose.
     fn add_stabilized_sound(
         &self,
         mut infos: Vec<VideoInfo>,
-        stream: &[&str],
+        streams: &[Vec<String>],
         segments: &[PathBuf],
         picture: &Path,
+        bar: &Bar,
     ) -> Result<()> {
         for (path, info) in self.inputs.iter().zip(&mut infos) {
             check_sound(path, info)?;
@@ -1248,13 +1244,21 @@ impl VideoProcessor {
             return Ok(());
         }
         log::info!("Adding the sound");
+        let progress = bar.step("Adding sound");
         let mut clips = Vec::with_capacity(infos.len());
-        for ((path, info), segment) in self.inputs.iter().zip(&mut infos).zip(segments) {
+        let parts = self
+            .inputs
+            .iter()
+            .zip(&mut infos)
+            .zip(streams.iter().zip(segments));
+        for ((path, info), (stream, segment)) in parts {
             if info.has_audio {
                 info.video_start = Some(start_of_picture(path, stream)?);
             }
             // As long as the join made it, so that no rounding adds up.
-            let duration = get_video_info(segment)?.duration * self.speed_multiplier;
+            let segment = get_video_info(segment)?;
+            let duration = segment.video_duration.unwrap_or(segment.duration);
+            let duration = duration * self.speed_multiplier;
             ensure!(
                 duration > 0.0,
                 "the output format has no timing for sound to follow"
@@ -1273,9 +1277,16 @@ impl VideoProcessor {
         // where that is.
         let delay = match get_video_info(picture)?.video_start {
             Some(_) => 0.0,
-            None => start_of_picture(picture, FIRST_PICTURE)?,
+            None => start_of_picture(picture, &map_film("v"))?,
         };
-        add_sound(picture, &clips, self.speed_multiplier, delay, &with_sound)?;
+        add_sound(
+            picture,
+            &clips,
+            self.speed_multiplier,
+            delay,
+            &with_sound,
+            progress,
+        )?;
         // Some formats end the picture with the sound.
         let frames = stabilize::frame_count(&with_sound);
         ensure!(
@@ -1287,7 +1298,7 @@ impl VideoProcessor {
     }
 }
 
-fn start_of_picture(path: &Path, stream: &[&str]) -> Result<f64> {
+fn start_of_picture(path: &Path, stream: &[String]) -> Result<f64> {
     first_picture(path, stream)
         .with_context(|| format!("Cannot use the picture of {path}", path = path.display()))
 }
@@ -1317,76 +1328,19 @@ fn check_sound(path: &Path, info: &mut VideoInfo) -> Result<()> {
 /// retry until the pass validates rather than trusting one exit code.
 const RETRY_ATTEMPTS: u32 = 6;
 
-/// Probe the first *video* stream's base frame rate (`r_frame_rate`) as an
-/// ffmpeg-ready string (e.g. `"30000/1001"`). Falls back to the formatted
-/// `default` when the value is missing or degenerate (e.g. a non-video first
-/// stream reporting `0/0`). Used to set a common CFR cadence when stitching.
-fn probe_video_fps(path: &Path, default: f64) -> String {
-    probe_stream_rate(path, "r_frame_rate").unwrap_or_else(|| format!("{default:.5}"))
-}
-
-/// Probe the decimation target for a speed change: the first video stream's
-/// average cadence (`avg_frame_rate`), falling back to the base `r_frame_rate`
-/// and then the formatted `default`. The average rate is the right target for
-/// variable-frame-rate sources — there `r_frame_rate` is only a timebase guess
-/// and can be far higher than the real cadence, which would otherwise keep too
-/// many frames after a speed-up.
-fn probe_target_fps(path: &Path, default: f64) -> String {
-    probe_stream_rate(path, "avg_frame_rate")
-        .or_else(|| probe_stream_rate(path, "r_frame_rate"))
-        .unwrap_or_else(|| format!("{default:.5}"))
-}
-
-/// Read a single rational rate entry (`r_frame_rate` or `avg_frame_rate`) for
-/// the first video stream, returning it verbatim only when it is a positive
-/// rational (`num > 0 && den > 0`); otherwise `None`.
-fn probe_stream_rate(path: &Path, entry: &str) -> Option<String> {
-    let show_entries = format!("stream={entry}");
-    let rate = capture(
-        tool("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                show_entries.as_str(),
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-            ])
-            .arg(absolutize(path)),
-    )
-    .ok()
-    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
-
-    if let Some((num, den)) = rate.split_once('/')
-        && let (Ok(num), Ok(den)) = (num.parse::<f64>(), den.parse::<f64>())
-        && num > 0.0
-        && den > 0.0
-    {
-        Some(rate)
+/// The length of the pictures of all clips, or 0 if that of one is unknown.
+fn total_length(infos: &[VideoInfo]) -> f64 {
+    let lengths = infos.iter().map(|i| i.video_duration.unwrap_or(i.duration));
+    if lengths.clone().all(|length| length > 0.0) {
+        lengths.sum()
     } else {
-        None
+        0.0
     }
 }
 
-/// Parse an ffmpeg frame-rate string (`"30000/1001"` or `"29.97"`) into a
-/// positive float, returning `None` when it is missing, malformed, or
-/// non-positive. Used to reject a degenerate source fps before feeding it to the
-/// `fps` filter (where `fps=0` would be invalid).
-fn fps_string_value(s: &str) -> Option<f64> {
-    if let Some((num, den)) = s.split_once('/') {
-        let num: f64 = num.trim().parse().ok()?;
-        let den: f64 = den.trim().parse().ok()?;
-        if num > 0.0 && den > 0.0 {
-            Some(num / den)
-        } else {
-            None
-        }
-    } else {
-        let value: f64 = s.trim().parse().ok()?;
-        (value > 0.0).then_some(value)
-    }
+/// The frame rate that stitched clips get: that of the first one.
+fn base_rate(clip: &Probe) -> String {
+    clip.base_rate.clone().unwrap_or_else(|| "0".to_string())
 }
 
 /// The compiled-in LUT `name`, written to a private temp dir (ffmpeg's `lut3d`
@@ -1675,6 +1629,15 @@ mod tests {
         }
     }
 
+    fn clip() -> Probe {
+        Probe {
+            info: info(3840, 2160, 0),
+            film: "0".to_string(),
+            base_rate: Some("60/1".to_string()),
+            average_rate: None,
+        }
+    }
+
     #[test]
     fn display_dimensions_swap_on_quarter_turns_only() {
         // Upright / half-turn: dimensions stay as stored.
@@ -1701,14 +1664,14 @@ mod tests {
     }
 
     #[test]
-    fn fps_string_value_parses_rational_and_decimal() {
-        assert_eq!(fps_string_value("30000/1001"), Some(30000.0 / 1001.0));
-        assert_eq!(fps_string_value("30"), Some(30.0));
-        assert_eq!(fps_string_value("60.0"), Some(60.0));
+    fn rate_value_parses_rational_and_decimal() {
+        assert_eq!(rate_value("30000/1001"), Some(30000.0 / 1001.0));
+        assert_eq!(rate_value("30"), Some(30.0));
+        assert_eq!(rate_value("60.0"), Some(60.0));
         // Degenerate or malformed rates are rejected so they never reach `fps=`.
-        assert_eq!(fps_string_value("0/0"), None);
-        assert_eq!(fps_string_value("0"), None);
-        assert_eq!(fps_string_value("abc"), None);
+        assert_eq!(rate_value("0/0"), None);
+        assert_eq!(rate_value("0"), None);
+        assert_eq!(rate_value("abc"), None);
     }
 
     #[test]
@@ -1742,7 +1705,7 @@ mod tests {
     fn resolve_target_fps_is_none_when_speed_unchanged() -> Result<()> {
         // Default speed is 1.0, so there is no decimation target.
         let p = VideoProcessor::new("in.mp4", "out.mp4");
-        assert_eq!(p.resolve_target_fps(&info(3840, 2160, 0))?, None);
+        assert_eq!(p.resolve_target_fps(&clip())?, None);
         Ok(())
     }
 
@@ -1752,7 +1715,7 @@ mod tests {
             .speed(10.0)
             .output_fps("0");
         assert!(
-            p.resolve_target_fps(&info(3840, 2160, 0)).is_err(),
+            p.resolve_target_fps(&clip()).is_err(),
             "an invalid --output-fps must error"
         );
     }

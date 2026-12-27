@@ -1,5 +1,6 @@
-use anyhow::{Context, Result, anyhow, ensure};
-use regex::Regex;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::Value;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -33,37 +34,247 @@ pub(crate) fn tool(program: &str) -> Command {
     command
 }
 
-/// Run `command` to its end, or until [`interrupt_flag`] is set.
-pub(crate) fn run(command: &mut Command) -> Result<ExitStatus> {
-    ensure_not_interrupted()?;
-    Running(command.spawn()?).wait()
-}
-
-/// Like [`Command::output`], but also ended by [`interrupt_flag`].
+/// Like [`Command::output`], but also ended by [`interrupt_flag`], and with no
+/// more than [`Messages`] keeps of standard error.
 pub(crate) fn capture(command: &mut Command) -> Result<Output> {
     ensure_not_interrupted()?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = Running(command.spawn()?);
-    let stdout = read_all(child.0.stdout.take());
-    let stderr = read_all(child.0.stderr.take());
+    let stdout = child.0.stdout.take().context("No standard output")?;
+    let stderr = child.0.stderr.take().context("No standard error")?;
+    let stdout = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        BufReader::new(stdout).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let stderr = read_messages(stderr, |_| {});
     let status = child.wait();
-    let (stdout, stderr) = (stdout.join(), stderr.join());
+    let (stdout, stderr) = (joined(stdout), joined(stderr));
     Ok(Output {
         status: status?,
-        stdout: stdout.map_err(|_| anyhow!("The stdout reader panicked"))??,
-        stderr: stderr.map_err(|_| anyhow!("The stderr reader panicked"))??,
+        stdout: stdout?,
+        stderr: stderr?,
     })
 }
 
-/// Read `pipe` to its end on a thread, so that a full pipe never blocks.
-fn read_all(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            pipe.read_to_end(&mut bytes)?;
+/// Has FFmpeg tell its progress on standard output, for [`follow`], and not in
+/// its messages.
+pub(crate) const PROGRESS: [&str; 3] = ["-nostats", "-progress", "pipe:1"];
+
+/// What the callback of [`follow`] is worked out from.
+enum Event {
+    /// The length of an input, in seconds. NaN if it is unknown.
+    Input(f64),
+    /// How far the output is, in seconds.
+    Output(f64),
+    Success,
+}
+
+/// The length of an output, on which its percentages count.
+#[derive(Clone, Copy)]
+pub(crate) enum Length {
+    /// In seconds. 0 if it is unknown.
+    Seconds(f64),
+    /// That of the first `count` inputs together, played `speed` times as fast.
+    Inputs { count: usize, speed: f64 },
+}
+
+/// Run an FFmpeg with the [`PROGRESS`] options to its end, or until
+/// [`interrupt_flag`] is set. For the callback see [`FFmpegCommand::execute`].
+pub(crate) fn follow(
+    command: &mut Command,
+    length: Length,
+    callback: impl Fn(f64, String) + Send + 'static,
+) -> Result<()> {
+    ensure_not_interrupted()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = Running(command.spawn().context("Failed to spawn FFmpeg process")?);
+    let stdout = child.0.stdout.take().context("No standard output")?;
+    let stderr = child.0.stderr.take().context("No standard error")?;
+
+    // Sending fails only once the callback has panicked, which stops nothing.
+    let (events, received) = mpsc::channel();
+    let inputs = events.clone();
+    let mut expected = match length {
+        Length::Seconds(_) => 0,
+        Length::Inputs { count, .. } => count,
+    };
+    let messages = read_messages(stderr, move |line| {
+        if expected > 0
+            && let Some(length) = input_length(line)
+        {
+            expected -= 1;
+            let _ = inputs.send(Event::Input(length));
         }
-        Ok(bytes)
+    });
+    let outputs = events.clone();
+    let progress = thread::spawn(move || {
+        read_lines(stdout, |line| {
+            if let Some(time) = output_time(line) {
+                let _ = outputs.send(Event::Output(time));
+            }
+        })?;
+        Ok(Vec::new())
+    });
+    // On a thread of its own, so that FFmpeg never waits for it.
+    let reporter = thread::spawn(move || report(&received, length, callback));
+
+    // With FFmpeg gone, one way or the other, all threads come to an end.
+    let status = child.wait();
+    let (messages, progress) = (joined(messages), joined(progress));
+    if status.as_ref().is_ok_and(ExitStatus::success) {
+        let _ = events.send(Event::Success);
+    }
+    drop(events);
+    if reporter.join().is_err() {
+        log::warn!("The progress callback panicked");
+    }
+    let status = status.context("Failed to wait for FFmpeg process")?;
+    progress?;
+    let messages = messages?;
+    let messages = String::from_utf8_lossy(&messages);
+    log::debug!("Messages of FFmpeg:\n{messages}");
+    if !status.success() {
+        // Encoders print up to 20 lines of statistics after the reason. What
+        // FFmpeg tells about itself and the files is indented: its build, and
+        // metadata such as the place of a recording, which is not for an error.
+        let told = |line: &&str| !line.is_empty() && !line.starts_with(' ');
+        let lines: Vec<_> = messages.lines().filter(told).collect();
+        let last = lines[lines.len().saturating_sub(30)..].join("\n");
+        bail!("FFmpeg failed ({status}). Its last messages:\n{last}");
+    }
+    Ok(())
+}
+
+/// Turn events into calls of `callback`, until there are no more. It gets the
+/// newest state only, so that a slow one does not fall behind.
+fn report(events: &mpsc::Receiver<Event>, length: Length, callback: impl Fn(f64, String)) {
+    let mut inputs = 0.0;
+    let mut reached = 0.0;
+    while let Ok(event) = events.recv() {
+        let mut output = None;
+        for event in std::iter::once(event).chain(events.try_iter()) {
+            match event {
+                Event::Input(length) => inputs += length,
+                Event::Output(time) => output = Some(time),
+                Event::Success => return callback(100.0, "Processing: 100.0%".to_string()),
+            }
+        }
+        let Some(time) = output else { continue };
+        let total = match length {
+            Length::Seconds(seconds) => seconds,
+            Length::Inputs { speed, .. } => inputs / speed,
+        };
+        if total > 0.0 {
+            // 100% is for success. The length may be a bit off, too.
+            let percent = (time / total * 100.0).min(99.9);
+            if percent > reached {
+                reached = percent;
+                callback(percent, format!("Processing: {percent:.1}%"));
+            }
+        } else {
+            callback(0.0, format!("Processing: {time:.1} s done"));
+        }
+    }
+}
+
+/// The length in a line such as `  Duration: 00:01:02.50, start: 0.000000, ...`,
+/// which FFmpeg prints for each input. NaN if it is `N/A`.
+fn input_length(line: &[u8]) -> Option<f64> {
+    let line = std::str::from_utf8(line).ok()?;
+    let clock = line.trim_start().strip_prefix("Duration: ")?;
+    let clock = clock.split(',').next()?;
+    let add = |sum: f64, part: &str| sum * 60.0 + part.parse().unwrap_or(f64::NAN);
+    Some(clock.split(':').fold(0.0, add))
+}
+
+/// The time in a line such as `out_time_us=1500000`, in seconds. `None` for any
+/// other line, and for `N/A` or 0, before FFmpeg has written something.
+fn output_time(line: &[u8]) -> Option<f64> {
+    let line = std::str::from_utf8(line).ok()?;
+    let time = line.trim_end().strip_prefix("out_time_us=")?;
+    let time: f64 = time.parse().ok()?;
+    (time > 0.0).then_some(time / 1e6)
+}
+
+/// Give `pipe` to `take` line by line to its end, whatever is in it. Long lines
+/// come in parts.
+fn read_lines(pipe: impl Read, mut take: impl FnMut(&[u8])) -> std::io::Result<()> {
+    let mut pipe = BufReader::new(pipe);
+    let mut line = Vec::new();
+    while pipe.by_ref().take(4096).read_until(b'\n', &mut line)? > 0 {
+        take(&line);
+        line.clear();
+    }
+    Ok(())
+}
+
+type Reader = JoinHandle<std::io::Result<Vec<u8>>>;
+
+/// Read messages to their end on a thread, so that a full pipe never blocks, and
+/// return what [`Messages`] keeps of them. Each line goes to `take`, too.
+fn read_messages(
+    pipe: impl Read + Send + 'static,
+    mut take: impl FnMut(&[u8]) + Send + 'static,
+) -> Reader {
+    thread::spawn(move || {
+        let mut messages = Messages::default();
+        read_lines(pipe, |line| {
+            messages.add(line);
+            take(line);
+        })?;
+        Ok(messages.into_bytes())
     })
+}
+
+fn joined(reader: Reader) -> Result<Vec<u8>> {
+    let bytes = reader.join().map_err(|_| anyhow!("A reader panicked"))?;
+    bytes.context("Could not read what the program printed")
+}
+
+/// The first and the last messages of a program, up to 64 KiB with the note on
+/// what is left out: over a damaged file FFmpeg can print gigabytes.
+#[derive(Default)]
+struct Messages {
+    first: Vec<u8>,
+    last: VecDeque<u8>,
+    left_out: usize,
+    /// Whether `last` begins in the middle of a line.
+    cut: bool,
+}
+
+impl Messages {
+    const HALF: usize = 32 * 1024 - 32;
+
+    fn add(&mut self, bytes: &[u8]) {
+        let room = Self::HALF - self.first.len();
+        let (first, last) = bytes.split_at(room.min(bytes.len()));
+        self.first.extend(first);
+        self.last.extend(last);
+        let excess = self.last.len().saturating_sub(Self::HALF);
+        if let Some(byte) = self.last.drain(..excess).next_back() {
+            self.cut = byte != b'\n';
+        }
+        self.left_out += excess;
+    }
+
+    fn into_bytes(mut self) -> Vec<u8> {
+        let mut bytes = self.first;
+        if self.left_out > 0 {
+            // Go on with a whole line: the rest of one does not show whether it
+            // was indented, as private metadata is.
+            let mut left = self.left_out;
+            if self.cut {
+                let end = self.last.iter().position(|&byte| byte == b'\n');
+                let rest = end.map_or(self.last.len(), |end| end + 1);
+                self.last.drain(..rest);
+                left += rest;
+            }
+            bytes.extend(format!("\n[{left} bytes left out]\n").bytes());
+        }
+        bytes.extend(self.last);
+        bytes
+    }
 }
 
 /// A process that is killed, if it still runs, and reaped when dropped, so that
@@ -183,13 +394,14 @@ fn atempo_filters(multiplier: f64) -> Vec<String> {
 /// Write the finished `picture` to `output` unchanged, together with the sound
 /// of the clips it was made from, `speed` times as fast and `delay` seconds
 /// late. The sound of a single clip keeps its format, and may go on after the
-/// picture.
+/// picture. For `progress` see [`FFmpegCommand::execute`].
 pub(crate) fn add_sound(
     picture: &Path,
     clips: &[(&Path, StitchAudio)],
     speed: f64,
     delay: f64,
     output: &Path,
+    progress: impl Fn(f64, String) + Send + 'static,
 ) -> Result<()> {
     let mut graph = String::new();
     let mut sound = if let [(_, clip)] = clips {
@@ -211,8 +423,8 @@ pub(crate) fn add_sound(
     graph.push_str(&format!("{sound},asetpts=PTS+{delay}/TB[a]"));
 
     let mut command = tool("ffmpeg");
-    command.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]);
-    command.arg(absolutize(picture));
+    command.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    command.args(PROGRESS).arg("-i").arg(absolutize(picture));
     for (clip, _) in clips {
         command.arg("-i").arg(absolutize(clip));
     }
@@ -227,9 +439,9 @@ pub(crate) fn add_sound(
     if has_extension(output, &["mkv", "webm", "avi", "wmv", "asf"]) {
         command.args(["-avoid_negative_ts", "disabled"]);
     }
-    let status = run(command.arg(absolutize(output)))?;
-    ensure!(status.success(), "FFmpeg failed: {status}");
-    Ok(())
+    let total: f64 = clips.iter().map(|(_, clip)| clip.duration).sum();
+    let command = command.arg(absolutize(output));
+    follow(command, Length::Seconds(total / speed), progress)
 }
 
 /// FFmpeg command builder with fluent interface
@@ -257,9 +469,10 @@ pub struct FFmpegCommand {
     /// options and a `format` restriction that fix how the clip is read and
     /// what reaches the concat filter. Empty leaves both to ffmpeg.
     concat_input_pin: String,
-    /// Known total duration in seconds, used for progress because the concat
-    /// filter does not produce a single `Duration` line FFmpeg can report.
+    /// Known length of the output in seconds, for progress.
     total_duration: Option<f64>,
+    /// How much shorter than the inputs the output is, for progress.
+    speed: f64,
     /// When set, the output carries no audio (audio is neither filtered nor
     /// mapped). Used for stabilization intermediates.
     video_only: bool,
@@ -270,6 +483,8 @@ pub struct FFmpegCommand {
     /// When set, disable ffmpeg's automatic rotation (`-noautorotate`) on every
     /// input, so footage keeps its stored orientation.
     no_autorotate: bool,
+    /// The film in each input (see [`Probe::film`]). Empty: the first picture.
+    films: Vec<String>,
 }
 
 impl FFmpegCommand {
@@ -299,9 +514,11 @@ impl FFmpegCommand {
             concat_audio: Vec::new(),
             concat_input_pin: String::new(),
             total_duration: None,
+            speed: 1.0,
             video_only: false,
             working_dir: None,
             no_autorotate: false,
+            films: Vec::new(),
         }
     }
 
@@ -327,20 +544,32 @@ impl FFmpegCommand {
         self
     }
 
-    /// Provide a known total duration (seconds) for progress reporting.
-    /// Needed for concat, where FFmpeg cannot report a single Duration line.
+    /// Provide the length of the output in seconds, after any change of speed,
+    /// for the percentages of [`execute`](Self::execute). Without it they count
+    /// on the length of the first input, or of all if they are stitched, by the
+    /// factor of [`speed`](Self::speed).
     pub fn total_duration(mut self, seconds: f64) -> Self {
         self.total_duration = Some(seconds);
         self
     }
 
+    /// Filter these streams, one for each input, and not the first pictures.
+    pub(crate) fn films(mut self, films: Vec<String>) -> Self {
+        self.films = films;
+        self
+    }
+
+    fn film(&self, input: usize) -> &str {
+        self.films.get(input).map_or("v", String::as_str)
+    }
+
     /// The options with which a probe gets the picture that this command takes
-    /// from a single input: a filter gets the first, else FFmpeg chooses.
-    pub(crate) fn picture_stream(&self) -> &'static [&'static str] {
+    /// from a single input: a filter gets the film, else FFmpeg chooses.
+    pub(crate) fn picture_stream(&self) -> Vec<String> {
         if self.video_filters.is_empty() {
-            &["-an", "-sn", "-dn"]
+            ["-an", "-sn", "-dn"].map(String::from).to_vec()
         } else {
-            FIRST_PICTURE
+            map_film(self.film(0))
         }
     }
 
@@ -473,6 +702,7 @@ impl FFmpegCommand {
             return self;
         }
         if multiplier != 1.0 {
+            self.speed *= multiplier;
             // Video speed adjustment. Speed factors are written with `{}`, the
             // shortest exact form, never rounded: 1/6 as 0.1667 stretches the
             // timeline enough to skip a frame every ~5000.
@@ -709,6 +939,11 @@ impl FFmpegCommand {
 
     /// Build the FFmpeg command
     pub fn build(&self) -> Command {
+        self.command(&[])
+    }
+
+    /// The command with more `global` options.
+    fn command(&self, global: &[&str]) -> Command {
         let mut cmd = tool("ffmpeg");
 
         // Run from the configured working directory, if any.
@@ -720,6 +955,7 @@ impl FFmpegCommand {
         if self.overwrite {
             cmd.arg("-y");
         }
+        cmd.args(global);
 
         // Hardware acceleration (applies to the inputs that follow)
         if let Some(ref hw) = self.hw_accel {
@@ -763,8 +999,9 @@ impl FFmpegCommand {
                 // start PTS (trimmed sources, MP4 edit lists) can produce gaps
                 // or non-monotonic-timestamp failures.
                 graph.push_str(&format!(
-                    "[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease{pin},\
-                     pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{timing}[v{i}];"
+                    "[{i}:{film}]scale={w}:{h}:force_original_aspect_ratio=decrease{pin},\
+                     pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{timing}[v{i}];",
+                    film = self.film(i)
                 ));
                 if let Some(clip) = audio.get(i) {
                     graph.push_str(&format!("{sound}[a{i}];", sound = clip.stitched(i)));
@@ -810,7 +1047,10 @@ impl FFmpegCommand {
             if !self.video_filters.is_empty() {
                 // The trailing format guards against RGB-producing filters (e.g.
                 // lut3d) leaving the output as gbrp, which breaks many encoders.
-                filter_complex.push_str(&format!("[0:v]{video_chain},format={out_fmt}[v]"));
+                filter_complex.push_str(&format!(
+                    "[0:{film}]{video_chain},format={out_fmt}[v]",
+                    film = self.film(0)
+                ));
                 has_video_filters = true;
             }
 
@@ -905,115 +1145,38 @@ impl FFmpegCommand {
         cmd
     }
 
-    /// Execute the FFmpeg command with progress tracking
+    /// Execute the FFmpeg command with progress tracking.
+    ///
+    /// The callback gets how much of the output is written, in percent of its
+    /// length, and a text that says the same. The length is that of
+    /// [`total_duration`](Self::total_duration), else that of the first input, or
+    /// of all if they are stitched, by the speed; options such as `-t` do not
+    /// count. The percentage only rises, and reaches 100 when FFmpeg has
+    /// succeeded, and only then. While the length is unknown it is 0, and the
+    /// text tells the seconds that are written.
+    ///
+    /// The calls come from another thread, about two a second, and the last one
+    /// before this returns. FFmpeg does not wait for them: a slow callback
+    /// misses values, and after a panic there are no more calls.
+    ///
+    /// The error of a failed run ends with the last messages of FFmpeg.
     pub fn execute<F>(&self, progress_callback: F) -> Result<()>
     where
         F: Fn(f64, String) + Send + 'static,
     {
-        let mut cmd = self.build();
-        // Progress is parsed from stderr; stdout is unused. Discard it rather
-        // than pipe-without-draining, which could deadlock if ffmpeg writes a
-        // lot to stdout (e.g. a stream muxed to "-").
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-
-        log::info!("Executing FFmpeg command: {:?}", cmd);
-
-        // Debug: print the exact command being run
-        let cmd_string = format!("{:?}", cmd);
-        log::debug!("Raw command: {}", cmd_string);
-
-        ensure_not_interrupted()?;
-        let mut child = Running(cmd.spawn().context("Failed to spawn FFmpeg process")?);
-
-        // Set up progress monitoring
-        let stderr = child
-            .0
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Failed to capture stderr"))?;
-
-        let (tx, rx) = mpsc::channel();
-
-        // Use the caller-provided duration when available (e.g. concat input,
-        // where FFmpeg cannot report a real Duration line).
-        let total_override = self.total_duration;
-
-        // Spawn thread to read stderr and parse progress
-        let reader_thread = thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            let duration_regex = Regex::new(r"Duration: (\d{2}):(\d{2}):(\d{2})\.(\d{2})").unwrap();
-            let progress_regex = Regex::new(r"time=(\d{2}):(\d{2}):(\d{2})\.(\d{2})").unwrap();
-
-            let mut total_duration: Option<f64> = total_override;
-            let mut all_output = String::new();
-
-            for line in reader.lines().map_while(Result::ok) {
-                all_output.push_str(&line);
-                all_output.push('\n');
-
-                // Parse total duration
-                if total_duration.is_none()
-                    && let Some(caps) = duration_regex.captures(&line)
-                {
-                    let hours: f64 = caps[1].parse().unwrap_or(0.0);
-                    let minutes: f64 = caps[2].parse().unwrap_or(0.0);
-                    let seconds: f64 = caps[3].parse().unwrap_or(0.0);
-                    let centis: f64 = caps[4].parse().unwrap_or(0.0);
-                    total_duration =
-                        Some(hours * 3600.0 + minutes * 60.0 + seconds + centis / 100.0);
-                }
-
-                // Parse current progress
-                if let Some(caps) = progress_regex.captures(&line) {
-                    let hours: f64 = caps[1].parse().unwrap_or(0.0);
-                    let minutes: f64 = caps[2].parse().unwrap_or(0.0);
-                    let seconds: f64 = caps[3].parse().unwrap_or(0.0);
-                    let centis: f64 = caps[4].parse().unwrap_or(0.0);
-                    let current_time = hours * 3600.0 + minutes * 60.0 + seconds + centis / 100.0;
-
-                    if let Some(duration) = total_duration {
-                        let progress = (current_time / duration * 100.0).min(100.0);
-                        let _ = tx.send((progress, line.clone()));
-                    }
-                }
-
-                // Also send the raw line for debugging
-                let _ = tx.send((0.0, line));
-            }
-            all_output
-        });
-
-        // Process progress updates
-        let progress_thread = thread::spawn(move || {
-            while let Ok((progress, _message)) = rx.recv() {
-                if progress > 0.0 {
-                    progress_callback(progress, format!("Processing: {:.1}%", progress));
-                }
-            }
-        });
-
-        // Wait for FFmpeg to complete
-        let status = child.wait();
-
-        // Wait for both threads to finish, interrupted or not, and get all
-        // output. FFmpeg is gone, which ends the first and that the second.
-        let all_output = reader_thread
-            .join()
-            .unwrap_or_else(|_| String::from("Failed to get output"));
-        if progress_thread.join().is_err() {
-            log::warn!("The progress callback panicked");
-        }
-        let status = status.context("Failed to wait for FFmpeg process")?;
-
-        if !status.success() {
-            log::error!("FFmpeg failed with output:\n{}", all_output);
-            anyhow::bail!(
-                "FFmpeg failed with exit code: {:?}. Check logs for details.",
-                status.code()
-            );
-        }
-
-        Ok(())
+        let mut cmd = self.command(&PROGRESS);
+        log::info!("Executing FFmpeg command: {cmd:?}");
+        let length = match self.total_duration {
+            Some(total) if total > 0.0 => Length::Seconds(total),
+            _ => Length::Inputs {
+                count: self
+                    .concat_normalize
+                    .as_ref()
+                    .map_or(1, |_| self.inputs.len()),
+                speed: self.speed,
+            },
+        };
+        follow(&mut cmd, length, progress_callback)
     }
 }
 
@@ -1036,18 +1199,16 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 pub fn check_ffmpeg() -> Result<String> {
     let output = tool("ffmpeg")
         .arg("-version")
+        .stderr(Stdio::null())
         .output()
         .context("FFmpeg not found. Please install FFmpeg.")?;
 
-    let version = String::from_utf8_lossy(&output.stdout);
-
-    // Extract version number
-    let version_regex = Regex::new(r"ffmpeg version (\S+)").unwrap();
-    if let Some(caps) = version_regex.captures(&version) {
-        Ok(caps[1].to_string())
-    } else {
-        Ok("unknown".to_string())
-    }
+    // "ffmpeg version 9.1 Copyright (c) ..."
+    let banner = String::from_utf8_lossy(&output.stdout);
+    let version = banner
+        .strip_prefix("ffmpeg version ")
+        .and_then(|rest| rest.split_whitespace().next());
+    Ok(version.unwrap_or("unknown").to_string())
 }
 
 /// Make a path absolute (without requiring it to exist), falling back to the
@@ -1058,113 +1219,111 @@ pub(crate) fn absolutize(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Get video metadata using ffprobe
+/// Get video metadata using ffprobe. The picture is that of the film: the first
+/// video stream that is not a cover picture, or the cover if there is no other.
 pub fn get_video_info(path: impl AsRef<Path>) -> Result<VideoInfo> {
-    let output = capture(
-        tool("ffprobe")
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-            ])
-            .arg(absolutize(path.as_ref())),
-    )
-    .context("Failed to run ffprobe")?;
+    Ok(probe(path.as_ref())?.info)
+}
 
-    // ffprobe failed (missing/corrupt file, etc.): don't silently return zeroed
-    // metadata, which would feed a bogus 0x0 / 0fps plan into the pipeline.
-    if !output.status.success() {
-        anyhow::bail!(
-            "ffprobe failed for {path} (exit {code}): {stderr}",
-            path = path.as_ref().display(),
-            code = output
-                .status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".to_string()),
-            stderr = String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
+/// What a clip is, and which of its streams is the film.
+pub(crate) struct Probe {
+    pub info: VideoInfo,
+    /// The film as a stream specifier within the file: its index, or `v` in a
+    /// file without pictures.
+    pub film: String,
+    /// The base rate of the film (`r_frame_rate`), such as `30000/1001`.
+    pub base_rate: Option<String>,
+    /// Its average rate (`avg_frame_rate`).
+    pub average_rate: Option<String>,
+}
 
-    let json = String::from_utf8_lossy(&output.stdout);
-    let probe: serde_json::Value = serde_json::from_str(&json).with_context(|| {
-        format!(
-            "Invalid probe metadata for {path}",
-            path = path.as_ref().display()
-        )
-    })?;
-    let streams = probe["streams"].as_array().context("Missing stream list")?;
-    let first_stream = |kind| {
-        streams
-            .iter()
-            .find(|s| s["codec_type"].as_str() == Some(kind))
-    };
-    let video = first_stream("video");
-    let audio = first_stream("audio");
+pub(crate) fn probe(path: &Path) -> Result<Probe> {
+    let json = probe_json(path, &["-show_format"])?;
+    let film = film_of(&json);
+    let audio = streams(&json, "audio").next();
 
-    // Keep the legacy extraction for fields unrelated to stream timing.
-    let duration_regex = Regex::new(r#""duration":\s*"(\d+\.\d+)""#).unwrap();
-    let width_regex = Regex::new(r#""width":\s*(\d+)"#).unwrap();
-    let height_regex = Regex::new(r#""height":\s*(\d+)"#).unwrap();
-    let fps_regex = Regex::new(r#""r_frame_rate":\s*"(\d+)/(\d+)""#).unwrap();
-    let rotation_regex = Regex::new(r#""rotation":\s*(-?\d+)"#).unwrap();
-    let color_space_regex = Regex::new(r#""color_space":\s*"([^"]+)""#).unwrap();
-    let color_range_regex = Regex::new(r#""color_range":\s*"([^"]+)""#).unwrap();
+    let size = |key| film.and_then(|s| u32::try_from(s[key].as_u64()?).ok());
+    let tag = |key| film.and_then(|s| Some(s[key].as_str()?.to_string()));
+    let rate = |key| tag(key).filter(|rate| rate_value(rate).is_some());
+    let base_rate = rate("r_frame_rate");
+    let rotation = film
+        .and_then(|s| s["side_data_list"].as_array())
+        .and_then(|list| list.iter().find_map(|data| data["rotation"].as_i64()));
 
-    let duration = duration_regex
-        .captures(&json)
-        .and_then(|c| c[1].parse().ok())
-        .unwrap_or(0.0);
-
-    let width = width_regex
-        .captures(&json)
-        .and_then(|c| c[1].parse().ok())
-        .unwrap_or(0);
-
-    let height = height_regex
-        .captures(&json)
-        .and_then(|c| c[1].parse().ok())
-        .unwrap_or(0);
-
-    let fps = fps_regex
-        .captures(&json)
-        .and_then(|c| {
-            let num: f64 = c[1].parse().ok()?;
-            let den: f64 = c[2].parse().ok()?;
-            Some(num / den)
-        })
-        .unwrap_or(0.0);
-
-    let rotation = rotation_regex
-        .captures(&json)
-        .and_then(|c| c[1].parse().ok())
-        .unwrap_or(0);
-
-    let color_space = color_space_regex.captures(&json).map(|c| c[1].to_string());
-    let color_range = color_range_regex.captures(&json).map(|c| c[1].to_string());
-    let video_start = video.and_then(|s| seconds(&s["start_time"]));
-    let audio_start = audio.and_then(|s| seconds(&s["start_time"]));
-
-    Ok(VideoInfo {
-        duration,
-        width,
-        height,
-        fps,
-        rotation,
-        has_audio: audio.is_some(),
-        video_start,
-        video_duration: video.and_then(stream_duration),
-        audio_start,
-        audio_duration: audio.and_then(stream_duration),
-        color_space,
-        color_range,
+    Ok(Probe {
+        info: VideoInfo {
+            duration: seconds(&json["format"]["duration"]).unwrap_or(0.0),
+            width: size("width").unwrap_or(0),
+            height: size("height").unwrap_or(0),
+            fps: base_rate.as_deref().and_then(rate_value).unwrap_or(0.0),
+            rotation: rotation.and_then(|r| r.try_into().ok()).unwrap_or(0),
+            has_audio: audio.is_some(),
+            video_start: film.and_then(|s| seconds(&s["start_time"])),
+            video_duration: film.and_then(stream_duration),
+            audio_start: audio.and_then(|s| seconds(&s["start_time"])),
+            audio_duration: audio.and_then(stream_duration),
+            color_space: tag("color_space"),
+            color_range: tag("color_range"),
+        },
+        film: film
+            .and_then(|s| s["index"].as_u64())
+            .map_or("v".to_string(), |index| index.to_string()),
+        base_rate,
+        average_rate: rate("avg_frame_rate"),
     })
 }
 
-fn seconds(value: &serde_json::Value) -> Option<f64> {
+/// The streams of a file as `ffprobe` sees them, and what `options` add.
+fn probe_json(path: &Path, options: &[&str]) -> Result<Value> {
+    let output = capture(
+        tool("ffprobe")
+            .args(["-v", "error", "-of", "json", "-show_streams"])
+            .args(options)
+            .arg(absolutize(path)),
+    )
+    .context("Failed to run ffprobe")?;
+    // Do not go on with zeros for a missing or damaged file.
+    ensure!(
+        output.status.success(),
+        "ffprobe failed for {path} ({status}): {stderr}",
+        path = path.display(),
+        status = output.status,
+        stderr = String::from_utf8_lossy(&output.stderr).trim()
+    );
+    serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("Invalid probe metadata for {path}", path = path.display()))
+}
+
+fn streams<'a>(json: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    let streams = json["streams"].as_array().into_iter().flatten();
+    streams.filter(move |stream| stream["codec_type"] == kind)
+}
+
+/// The film: the first video stream that is not a cover picture, which FFmpeg
+/// calls an attached one. A file with nothing else has that as its film.
+fn film_of(json: &Value) -> Option<&Value> {
+    streams(json, "video")
+        .find(|stream| stream["disposition"]["attached_pic"] != 1)
+        .or_else(|| streams(json, "video").next())
+}
+
+/// Count the packets of the film, which reads the whole file.
+pub(crate) fn count_packets(path: &Path) -> Result<u64> {
+    let json = probe_json(path, &["-select_streams", "v", "-count_packets"])?;
+    film_of(&json)
+        .and_then(|film| film["nb_read_packets"].as_str()?.parse().ok())
+        .with_context(|| format!("No frames in {path}", path = path.display()))
+}
+
+/// The value of a frame rate as FFmpeg writes it (`30000/1001` or `29.97`), or
+/// `None` if it is malformed or not positive: `fps=0` would be invalid.
+pub(crate) fn rate_value(rate: &str) -> Option<f64> {
+    let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
+    let positive = |s: &str| s.trim().parse::<f64>().ok().filter(|&v| v > 0.0);
+    Some(positive(num)? / positive(den)?)
+}
+
+fn seconds(value: &Value) -> Option<f64> {
     value
         .as_str()?
         .parse::<f64>()
@@ -1174,18 +1333,22 @@ fn seconds(value: &serde_json::Value) -> Option<f64> {
 
 /// The length the container gives the stream. A Matroska `DURATION` tag does not
 /// count: some programs write the length there, others the time of the end.
-fn stream_duration(stream: &serde_json::Value) -> Option<f64> {
+fn stream_duration(stream: &Value) -> Option<f64> {
     seconds(&stream["duration"]).filter(|&d| d > 0.0)
 }
 
-pub(crate) const FIRST_PICTURE: &[&str] = &["-map", "0:v:0"];
+/// The options that choose the film (see [`Probe::film`]).
+pub(crate) fn map_film(film: &str) -> Vec<String> {
+    vec!["-map".to_string(), format!("0:{film}")]
+}
 
 /// The timestamp of the first picture that can be decoded. The start time of the
 /// stream does not tell: a recording can begin between two keyframes. `stream`
 /// are the options that choose the stream.
-pub(crate) fn first_picture(path: &Path, stream: &[&str]) -> Result<f64> {
-    let first = ["-frames:v", "1", "-enc_time_base:v", "1:90000"];
-    first_timestamp(path, &[stream, &first].concat())
+pub(crate) fn first_picture(path: &Path, stream: &[String]) -> Result<f64> {
+    let mut options: Vec<_> = stream.iter().map(String::as_str).collect();
+    options.extend(["-frames:v", "1", "-enc_time_base:v", "1:90000"]);
+    first_timestamp(path, &options)
 }
 
 /// The timestamp of the first sound. Fails if the first part of the track cannot
@@ -1216,14 +1379,18 @@ fn first_timestamp(path: &Path, options: &[&str]) -> Result<f64> {
 
 /// Find the start and the length of the picture when the container provides no
 /// stream duration. Read packet timestamps without decoding video.
-pub(crate) fn video_span_from_packets(path: &Path, frame_duration: f64) -> Result<(f64, f64)> {
+pub(crate) fn video_span_from_packets(
+    path: &Path,
+    film: &str,
+    frame_duration: f64,
+) -> Result<(f64, f64)> {
     let output = capture(
         tool("ffprobe")
             .args([
                 "-v",
                 "error",
                 "-select_streams",
-                "v:0",
+                film,
                 "-show_entries",
                 "packet=pts_time,duration_time",
                 "-of",
@@ -1287,6 +1454,21 @@ impl VideoInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real FFmpeg does not let a test choose where the cut falls.
+    #[test]
+    fn kept_messages_go_on_with_a_whole_line() {
+        for (left, kept) in [(0, "reason\n"), (1, "")] {
+            let mut messages = Messages::default();
+            messages.add(&[b'.'; Messages::HALF]);
+            messages.add(b"left out\n");
+            let rest = "x".repeat(Messages::HALF + left - "reason\n\n".len());
+            messages.add(format!("reason\n{rest}\n").as_bytes());
+            let text = String::from_utf8(messages.into_bytes()).unwrap();
+            let (_, last) = text.split_once("bytes left out]\n").unwrap();
+            assert_eq!(last, format!("{kept}{rest}\n"));
+        }
+    }
 
     /// Collect the built command's arguments as owned strings for inspection.
     fn args_of(cmd: &Command) -> Vec<String> {

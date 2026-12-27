@@ -283,6 +283,34 @@ fn no_pass_gets_both_rate_controls() -> Result<()> {
     Ok(())
 }
 
+/// Over a damaged file FFmpeg can print gigabytes.
+#[cfg(unix)]
+#[test]
+fn a_failed_run_shows_the_last_messages_and_keeps_few() -> Result<()> {
+    let dir = clips()?;
+    let hook = r#"case "$1" in -y) awk 'BEGIN { for (i = 1; i <= 200000; i++) print "message", i }' >&2; exit 1;; esac"#;
+    let run = |level: &str| -> Result<String> {
+        let run = hooked(dir.path(), hook)?
+            .env("RUST_LOG", level)
+            // A backtrace after the error would count, too.
+            .env("RUST_BACKTRACE", "0")
+            .args(["-i", "a.mp4", "-o", "out.mp4"])
+            .output()?;
+        assert!(!run.status.success());
+        Ok(stderr(&run))
+    };
+    let log = run("off")?;
+    assert!(log.contains("message 199999\n"), "{log}");
+    assert!(log.len() < 4096, "{length} bytes", length = log.len());
+    // The rest of what is kept.
+    let log = run("debug")?;
+    assert!(log.contains("message 1\n"), "{log}");
+    assert!(log.contains(" bytes left out]"), "{log}");
+    // 64 KiB, which the logger indents.
+    assert!(log.len() < 100_000, "{length} bytes", length = log.len());
+    Ok(())
+}
+
 /// FFmpeg opens the output, or `file` next to it, writes a part of it, and then
 /// fails, or hangs until speedy gets a signal.
 #[cfg(unix)]
@@ -393,8 +421,9 @@ fn a_replaced_output_keeps_its_group() -> Result<()> {
 #[cfg(unix)]
 const ENDS: [(&str, Option<&str>); 3] = [
     ("exit 1", None),
-    ("exec sleep 60", Some("INT")),
-    ("exec sleep 60", Some("TERM")),
+    // Both pipes stay full.
+    ("exec yes >&2", Some("INT")),
+    ("exec yes", Some("TERM")),
 ];
 
 #[cfg(unix)]
