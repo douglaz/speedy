@@ -116,9 +116,9 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 
 - Stitching keeps sound in sync with the picture in one 48 kHz stereo track.
   Clips without sound, or with sound that cannot be decoded from its start, are
-  silent. There is no audio track if no clip has a usable one, or if encoding
-  with sound fails. FFmpeg 8.1 and later fail if most of a track is damaged;
-  older versions leave only the damaged part silent.
+  silent. There is no audio track if no clip has a usable one, or if the sound
+  cannot be encoded or timed. FFmpeg 8.1 and later fail if most of a track is
+  damaged; older versions leave only the damaged part silent.
 - Slowed down sound is in time to within one source frame at 30 fps, which is
   133 ms at 0.25x. It blurs: the slower, the softer each sound starts and ends.
 - Stabilized output keeps its sound, from the first picture on. If the sound

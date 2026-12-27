@@ -245,6 +245,62 @@ fn missing_vid_stab_is_found_before_any_encode() -> Result<()> {
     Ok(())
 }
 
+/// First only the stitch fails, also with more sound than FFmpeg holds back for
+/// a picture that ends early. Then all that has a picture fails, then the sound
+/// and also the stitch without it, and then all that writes more than 40 kB,
+/// which is enough for the picture.
+#[cfg(unix)]
+#[test]
+fn a_stitch_that_fails_for_another_reason_than_its_sound_is_not_made_silent() -> Result<()> {
+    let dir = clips()?;
+    let dir = dir.path();
+    let fail = |of: &str| format!("case \"$*\" in *{of}*) echo 'no such luck' >&2; exit 1;; esac");
+    let made = Command::new("ffmpeg")
+        .current_dir(dir)
+        .args(["-v", "error", "-stream_loop", "19", "-i", "a.mp4"])
+        .args(["-c", "copy", "long.mp4"])
+        .status()?;
+    ensure!(made.success(), "could not generate long.mp4");
+    let limit = "trap '' XFSZ; ulimit -f 80".to_string();
+    let first = "Error: FFmpeg failed";
+    let both = "Error: Stitching failed with sound (";
+    for (hook, clip, out, message, stitches) in [
+        (fail("'[v0]'"), "a.mp4", "out.mp4", first, 1),
+        (fail("'[v0]'"), "long.mp4", "out.flv", first, 1),
+        (fail("'[v]'"), "a.mp4", "out.mp4", first, 1),
+        (fail("'[v0]'*|*'[a]'"), "a.mp4", "out.mp4", both, 2),
+        (limit, "a.mp4", "out.mxf", "too large", 1),
+    ] {
+        std::fs::write(dir.join(out), "older")?;
+        let run = hooked(dir, &hook)?
+            .args(["-i", clip, clip, "-o", out])
+            .output()?;
+        let log = stderr(&run);
+        assert!(!run.status.success(), "{log}");
+        assert!(log.contains(message), "{log}");
+        assert_eq!(log.matches("Executing FFmpeg").count(), stitches, "{log}");
+        assert_eq!(std::fs::read(dir.join(out))?, b"older");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_built_in_lut_that_cannot_be_written_stops_the_run() -> Result<()> {
+    let dir = clips()?;
+    let run = Command::new(env!("CARGO_BIN_EXE_speedy"))
+        .current_dir(&dir)
+        .env("TMPDIR", dir.path().join("missing"))
+        .args(["-i", "a.mp4", "-o", "out.mp4", "--profile", "d-log"])
+        .args(["--output-color", "rec709"])
+        .output()?;
+    let log = stderr(&run);
+    assert!(!run.status.success(), "{log}");
+    assert!(log.contains("built-in LUT"), "{log}");
+    assert!(!dir.path().join("out.mp4").exists(), "{log}");
+    Ok(())
+}
+
 /// Encoders crash now and then; an error that FFmpeg reports comes again.
 #[cfg(unix)]
 #[test]

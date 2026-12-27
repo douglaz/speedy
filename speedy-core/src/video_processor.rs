@@ -500,32 +500,39 @@ impl VideoProcessor {
     /// come from the copies compiled into the binary. A missing profile LUT is
     /// not fatal: we log a warning and skip the color conversion rather than
     /// aborting, letting the other preset adjustments still apply.
-    fn get_profile_lut(&self) -> Option<ProfileLut> {
-        let lut_path = self.profile_lut_path()?;
+    /// A built-in one that cannot be written is: the user was promised it.
+    fn get_profile_lut(&self) -> Result<Option<ProfileLut>> {
+        let Some(lut_path) = self.profile_lut_path() else {
+            return Ok(None);
+        };
         if lut_path.exists() {
-            return Some(ProfileLut {
+            return Ok(Some(ProfileLut {
                 path: lut_path,
                 _temp: None,
-            });
+            }));
         }
-        let name = lut_path.file_name()?.to_str()?;
-        if let Some(lut) = embedded_lut(name) {
-            return Some(lut);
+        let built_in = EMBEDDED_LUTS
+            .iter()
+            .find(|(name, _)| lut_path.ends_with(name));
+        if let Some((name, content)) = built_in {
+            let lut = write_lut(name, content)
+                .with_context(|| format!("Could not write out the built-in LUT {name}"))?;
+            return Ok(Some(lut));
         }
         log::warn!(
             "{label} LUT not found at {path}; skipping color conversion",
             label = self.color.input.label(),
             path = lut_path.display()
         );
-        None
+        Ok(None)
     }
 
     /// The profile LUT to apply, looked up only when it would be used: an
     /// explicit `--lut` replaces it, and the HDR route never takes a Rec.709
     /// LUT.
-    fn wanted_profile_lut(&self) -> Option<ProfileLut> {
+    fn wanted_profile_lut(&self) -> Result<Option<ProfileLut>> {
         if self.lut_file.is_some() || self.color.is_hdr() {
-            return None;
+            return Ok(None);
         }
         self.get_profile_lut()
     }
@@ -594,7 +601,7 @@ impl VideoProcessor {
             log::warn!("stabilize_smoothing has no effect without stabilization enabled");
         }
 
-        let profile_lut = self.wanted_profile_lut();
+        let profile_lut = self.wanted_profile_lut()?;
         let profile_lut = profile_lut.as_ref().map(|lut| lut.path.as_path());
         let (staging, encoded) = self.create_staging()?;
 
@@ -632,7 +639,7 @@ impl VideoProcessor {
     }
 
     /// The unstabilized route: one ffmpeg command, written to `output`. Sound
-    /// must not stop a stitch: if it fails with sound, it is made without.
+    /// must not stop a stitch: if that is why it fails, it is made without.
     fn encode(
         &self,
         mut probes: Vec<Probe>,
@@ -642,37 +649,48 @@ impl VideoProcessor {
     ) -> Result<()> {
         let has_sound = |probes: &[Probe]| probes.iter().any(|clip| clip.info.has_audio);
         if probes.len() > 1 && has_sound(&probes) {
-            let result = self.prepare_stitch_audio(&mut probes).and_then(|()| {
-                let sound = has_sound(&probes);
-                if sound {
-                    self.encode_once(&probes, profile_lut, output, bar)?;
-                }
-                Ok(sound)
-            });
-            match result {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(e) => {
-                    ensure_not_interrupted()?;
-                    log::warn!("Stitching with sound failed; stitching without it: {e:#}");
-                    bar.restart();
-                    probes
-                        .iter_mut()
-                        .for_each(|clip| clip.info.has_audio = false);
-                }
+            let result = self
+                .prepare_stitch_audio(&mut probes)
+                .and_then(|()| self.command(&probes, profile_lut, output));
+            let error = match result {
+                Ok(_) if !has_sound(&probes) => None,
+                Ok(cmd) => match cmd.execute(bar.step("Processing")) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        ensure_not_interrupted()?;
+                        if !cmd.sound_is_to_blame() {
+                            return Err(e);
+                        }
+                        Some(e)
+                    }
+                },
+                Err(e) => Some(e),
+            };
+            if let Some(e) = error {
+                ensure_not_interrupted()?;
+                log::warn!("Stitching with sound failed; stitching without it: {e:#}");
+                bar.restart();
+                probes
+                    .iter_mut()
+                    .for_each(|clip| clip.info.has_audio = false);
+                return self
+                    .command(&probes, profile_lut, output)
+                    .and_then(|cmd| cmd.execute(bar.step("Processing")))
+                    .with_context(|| format!("Stitching failed with sound ({e:#}) and without"));
             }
         }
-        self.encode_once(&probes, profile_lut, output, bar)
+        self.command(&probes, profile_lut, output)?
+            .execute(bar.step("Processing"))
     }
 
-    fn encode_once(
+    /// The command of [`encode`](Self::encode).
+    fn command(
         &self,
         probes: &[Probe],
         profile_lut: Option<&Path>,
         output: &Path,
-        bar: &Bar,
-    ) -> Result<()> {
-        let cmd = self
+    ) -> Result<FFmpegCommand> {
+        Ok(self
             .plan(&ProbedInputs {
                 infos: probes.iter().map(|clip| clip.info.clone()).collect(),
                 stitch_fps: stitch_rate(&probes[0]),
@@ -680,9 +698,7 @@ impl VideoProcessor {
                 profile_lut: profile_lut.map(Path::to_path_buf),
             })?
             .films(probes.iter().map(|clip| clip.film.clone()).collect())
-            .output(output);
-
-        cmd.execute(bar.step("Processing"))
+            .output(output))
     }
 
     /// Complete what the probe says about the sound and the picture of stitched
@@ -1346,22 +1362,15 @@ fn intermediate_rate(enc: &stabilize::EncodeOpts) -> Option<RateControl> {
         .or(enc.rate)
 }
 
-/// The compiled-in LUT `name`, written to a private temp dir (ffmpeg's `lut3d`
-/// reads a file). `None` when there is no such LUT or it cannot be written.
-fn embedded_lut(name: &str) -> Option<ProfileLut> {
-    let (_, content) = EMBEDDED_LUTS.iter().find(|(n, _)| *n == name)?;
-    let write = || -> Result<ProfileLut> {
-        let dir = private_temp_dir("speedy-lut-", &std::env::temp_dir())?;
-        let path = dir.path().join(name);
-        std::fs::write(&path, content)?;
-        Ok(ProfileLut {
-            path,
-            _temp: Some(dir),
-        })
-    };
-    write()
-        .inspect_err(|e| log::warn!("Could not write out the built-in {name}: {e:#}"))
-        .ok()
+/// Write a compiled-in LUT to a private temp dir: ffmpeg's `lut3d` reads a file.
+fn write_lut(name: &str, content: &str) -> Result<ProfileLut> {
+    let dir = private_temp_dir("speedy-lut-", &std::env::temp_dir())?;
+    let path = dir.path().join(name);
+    std::fs::write(&path, content)?;
+    Ok(ProfileLut {
+        path,
+        _temp: Some(dir),
+    })
 }
 
 /// Freshly created with a random name, so no other user can plant links in it,
@@ -1676,7 +1685,7 @@ mod tests {
         }
         let processor =
             VideoProcessor::new("in.mp4", "out.mp4").input_color(crate::InputColor::SLog);
-        assert!(processor.get_profile_lut().is_none());
+        assert!(processor.get_profile_lut().unwrap().is_none());
     }
 
     #[test]

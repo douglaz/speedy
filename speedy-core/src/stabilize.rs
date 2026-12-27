@@ -106,7 +106,8 @@ pub fn frame_count(path: &Path) -> Option<u64> {
 /// Pass 1: detect camera motion into a transforms file (`.trf`).
 ///
 /// Detection runs on a brightness-normalized copy so exposure changes do not
-/// register as motion. Retried until the `.trf` is written non-empty.
+/// register as motion. Retried until the `.trf` is written non-empty. An error
+/// that FFmpeg reports itself is final.
 pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -> Result<()> {
     detect_with(input, trf, params, attempts, |_, _| {})
 }
@@ -203,7 +204,8 @@ fn keep_frames(output: &Path) -> Vec<String> {
 /// Pass 2: warp the frames with the detected transforms and encode.
 ///
 /// Retried until the output's frame count matches the input — guarding against
-/// intermittent filter/encoder crashes that leave a truncated file.
+/// intermittent filter/encoder crashes that leave a truncated file. An error that
+/// FFmpeg reports itself is final.
 pub fn transform(
     input: &Path,
     output: &Path,
