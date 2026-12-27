@@ -29,8 +29,7 @@ or if there is no release yet, [build Speedy](#build-it-yourself).
 | Windows (x86-64) | `speedy-windows-x86_64.zip` | `winget install Gyan.FFmpeg` |
 
 Homebrew does not put `ffmpeg-full` on `PATH`; add the `bin` folder in
-`brew --prefix ffmpeg-full`. Its plain `ffmpeg` works too, but without
-`--stabilize`. For Intel Macs, Homebrew has no ready-made FFmpeg any more.
+`brew --prefix ffmpeg-full`. Its plain `ffmpeg` works too, without `--stabilize`.
 
 Check, unpack and start it in the download folder. On Linux and macOS:
 
@@ -70,11 +69,8 @@ nix build github:douglaz/speedy     # the static Linux binary: result/bin/speedy
 ## Examples
 
 ```bash
-# Double the speed; audio pitch is corrected
-speedy -i input.mp4 -o output.mp4 --speed 2.0
-
-# Apply your own LUT
-speedy -i input.mp4 -o output.mp4 --lut color_grade.cube
+# Double the speed, with corrected audio pitch, and apply your own LUT
+speedy -i input.mp4 -o output.mp4 --speed 2.0 --lut color_grade.cube
 
 # Grade DJI Mavic 4 Pro D-Log footage with a preset
 speedy -i drone.mp4 -o graded.mp4 --preset mavic4pro-dlog
@@ -119,19 +115,18 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   more: the slower, the more.
 - Stabilized output keeps its sound, from the first picture on. If the sound
   cannot be used, or the output format cannot hold it, the video is silent, with
-  a warning.
+  a warning. There is no option for a silent file, but
+  `ffmpeg -i out.mp4 -c copy -an silent.mp4` makes one.
 - The output has to be a regular file: links, devices and playlists (`.m3u8`,
   `.mpd`) are refused. The video is first written inside a private
-  `.speedy-tmp-*` directory next to it. A killed run leaves that behind, and you
-  can delete it; so does a run that cannot move the finished video out of it,
-  and says where the video is.
+  `.speedy-tmp-*` directory next to it. A killed run leaves that behind, for you
+  to delete. So does a run that cannot move the video out; it says where it is.
 - `--bitrate` replaces the constant quality of the preset or the default. ProRes
   takes neither flag.
 - Clips of different size or orientation are scaled and padded to one frame.
-- When stitching, each clip is stabilized on its own, so the smoothing never
-  crosses a cut.
-- Stabilization works in 8 bits. For 10-bit H.265 from a preset that stabilizes
-  (`mavic4pro-dlog`, `dji`, `gopro`), add `--no-stabilize`.
+- Stabilization works in 8 bits, and on each clip on its own, so the smoothing
+  never crosses a cut. For 10-bit H.265 from a preset that stabilizes, add
+  `--no-stabilize`.
 
 ### Presets
 
@@ -143,11 +138,8 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 | Looks | `natural`, `cinematic`, `portrait` |
 
 Flags you pass override the preset. Presets always produce Rec.709.
-`speedy --list-presets` describes each one.
-
-`mavic4pro-dlog`, `dji` and `gopro` stabilize, and their output has the
-recorded sound, such as wind or voices. Speedy has no option for a silent file;
-`ffmpeg -i out.mp4 -c copy -an silent.mp4` makes one.
+`mavic4pro-dlog`, `dji` and `gopro` stabilize, and keep the recorded sound, such
+as wind or voices. `speedy --list-presets` describes each one.
 
 ### Log footage and LUTs
 
@@ -185,14 +177,13 @@ nix develop -c ./result/bin/speedy -i DJI_0001.MP4 -o hdr.mp4 \
 ## Development
 
 `nix develop` provides Rust, FFmpeg with OpenColorIO, and the Git hooks that
-check formatting and clippy. Before a pull request, run `cargo fmt --check`,
+check formatting and clippy. Before a pull request, read the
+[conventions](CONVENTIONS.md), and run `cargo fmt --check`,
 `cargo clippy --workspace -- -D warnings` and `cargo test --workspace` in it.
 
-The library is in [`speedy-core/`](speedy-core/src/lib.rs) and
-[can be used on its own](docs/library.md), the command is in
-[`speedy-cli/`](speedy-cli/src/main.rs), and DJI's LUTs are in [`luts/`](luts).
-[`CONVENTIONS.md`](CONVENTIONS.md) has the coding conventions.
-Issues and pull requests are welcome.
+The command is in [`speedy-cli/`](speedy-cli/src/main.rs), DJI's LUTs are in
+[`luts/`](luts), and the library in [`speedy-core/`](speedy-core/src/lib.rs)
+[can be used on its own](docs/library.md). Issues and pull requests are welcome.
 
 ## License
 
