@@ -16,9 +16,6 @@ use crate::{
     WorkingColor, check_ffmpeg, get_video_info,
 };
 
-// Type alias for color balance values (shadows RGB, midtones RGB, highlights RGB)
-type ColorBalanceValues = (f32, f32, f32, f32, f32, f32, f32, f32, f32);
-
 /// x265 CRF used for HDR output when no quality is set: the result is an
 /// upload master that the hosting platform re-encodes.
 const HDR_DEFAULT_QUALITY: u8 = 18;
@@ -107,10 +104,7 @@ pub struct VideoProcessor {
     vibrance: Option<f32>,
     curves: Option<String>,
     hue_shift: Option<f32>,
-    color_balance: Option<ColorBalanceValues>,
-    /// Set whenever a colour balance was asked for, even if its value did not
-    /// parse: HDR output refuses the option itself, not just a valid value.
-    color_balance_requested: bool,
+    color_balance: Option<String>,
     selective_color: Option<String>,
     /// Target output frame rate used when the speed is changed. `None` defaults
     /// to the source frame rate, which makes a speed-up drop frames instead of
@@ -157,7 +151,6 @@ impl VideoProcessor {
             curves: None,
             hue_shift: None,
             color_balance: None,
-            color_balance_requested: false,
             selective_color: None,
             output_fps: None,
             dehaze: None,
@@ -344,6 +337,13 @@ impl VideoProcessor {
             if let Some(spec) = &self.selective_color {
                 validate_selective_color(spec)?;
             }
+            if let Some(spec) = &self.color_balance {
+                ensure!(
+                    parse_color_balance(spec).is_some(),
+                    "Malformed --color-balance {spec:?}; expected \"rs:gs:bs,rm:gm:bm,rh:gh:bh\", each value from -1 to 1"
+                );
+            }
+            self.validate_scale()?;
             self.effective_rate()?;
             return Ok(());
         }
@@ -372,7 +372,7 @@ impl VideoProcessor {
             ("--vibrance", self.vibrance.is_some()),
             ("--selective-color", self.selective_color.is_some()),
             ("--hue-shift", self.hue_shift.is_some()),
-            ("--color-balance", self.color_balance_requested),
+            ("--color-balance", self.color_balance.is_some()),
             ("--denoise", self.denoise.is_some()),
             ("--sharpen", self.sharpen.is_some()),
         ];
@@ -414,6 +414,16 @@ impl VideoProcessor {
             "Invalid --saturation {saturation} for HDR output; must be between 0.0 and 2.0",
             saturation = self.saturation
         );
+        self.validate_scale()
+    }
+
+    fn validate_scale(&self) -> Result<()> {
+        if let Some(spec) = &self.scale {
+            ensure!(
+                parse_scale(spec).is_some(),
+                "Malformed --scale {spec:?}; expected e.g. \"1920x1080\" or \"1920:-1\""
+            );
+        }
         Ok(())
     }
 
@@ -472,33 +482,10 @@ impl VideoProcessor {
         self
     }
 
-    pub fn color_balance_str(mut self, balance_str: &str) -> Self {
-        self.color_balance_requested = true;
-        // Parse color balance string format: "rs:gs:bs,rm:gm:bm,rh:gh:bh"
-        let parts: Vec<&str> = balance_str.split(',').collect();
-        if parts.len() == 3 {
-            let shadows: Vec<f32> = parts[0].split(':').filter_map(|s| s.parse().ok()).collect();
-            let midtones: Vec<f32> = parts[1].split(':').filter_map(|s| s.parse().ok()).collect();
-            let highlights: Vec<f32> = parts[2].split(':').filter_map(|s| s.parse().ok()).collect();
-
-            if shadows.len() == 3 && midtones.len() == 3 && highlights.len() == 3 {
-                self.color_balance = Some((
-                    shadows[0],
-                    shadows[1],
-                    shadows[2],
-                    midtones[0],
-                    midtones[1],
-                    midtones[2],
-                    highlights[0],
-                    highlights[1],
-                    highlights[2],
-                ));
-                return self;
-            }
-        }
-        log::warn!(
-            "Ignoring malformed --color-balance {balance_str:?}; expected \"rs:gs:bs,rm:gm:bm,rh:gh:bh\""
-        );
+    /// `"rs:gs:bs,rm:gm:bm,rh:gh:bh"`: shadows, midtones and highlights, each
+    /// value from -1 to 1. [`validate`](Self::validate) refuses anything else.
+    pub fn color_balance_str(mut self, balance: &str) -> Self {
+        self.color_balance = Some(balance.to_string());
         self
     }
 
@@ -513,32 +500,39 @@ impl VideoProcessor {
     /// come from the copies compiled into the binary. A missing profile LUT is
     /// not fatal: we log a warning and skip the color conversion rather than
     /// aborting, letting the other preset adjustments still apply.
-    fn get_profile_lut(&self) -> Option<ProfileLut> {
-        let lut_path = self.profile_lut_path()?;
+    /// A built-in one that cannot be written is: the user was promised it.
+    fn get_profile_lut(&self) -> Result<Option<ProfileLut>> {
+        let Some(lut_path) = self.profile_lut_path() else {
+            return Ok(None);
+        };
         if lut_path.exists() {
-            return Some(ProfileLut {
+            return Ok(Some(ProfileLut {
                 path: lut_path,
                 _temp: None,
-            });
+            }));
         }
-        let name = lut_path.file_name()?.to_str()?;
-        if let Some(lut) = embedded_lut(name) {
-            return Some(lut);
+        let built_in = EMBEDDED_LUTS
+            .iter()
+            .find(|(name, _)| lut_path.ends_with(name));
+        if let Some((name, content)) = built_in {
+            let lut = write_lut(name, content)
+                .with_context(|| format!("Could not write out the built-in LUT {name}"))?;
+            return Ok(Some(lut));
         }
         log::warn!(
             "{label} LUT not found at {path}; skipping color conversion",
             label = self.color.input.label(),
             path = lut_path.display()
         );
-        None
+        Ok(None)
     }
 
     /// The profile LUT to apply, looked up only when it would be used: an
     /// explicit `--lut` replaces it, and the HDR route never takes a Rec.709
     /// LUT.
-    fn wanted_profile_lut(&self) -> Option<ProfileLut> {
+    fn wanted_profile_lut(&self) -> Result<Option<ProfileLut>> {
         if self.lut_file.is_some() || self.color.is_hdr() {
-            return None;
+            return Ok(None);
         }
         self.get_profile_lut()
     }
@@ -580,6 +574,9 @@ impl VideoProcessor {
         if self.color.is_hdr() {
             color::ensure_ocio_filter()?;
         }
+        if self.stabilize {
+            stabilize::ensure_vidstab_filters()?;
+        }
 
         log::info!("Analyzing input video...");
         let probes = self
@@ -604,7 +601,7 @@ impl VideoProcessor {
             log::warn!("stabilize_smoothing has no effect without stabilization enabled");
         }
 
-        let profile_lut = self.wanted_profile_lut();
+        let profile_lut = self.wanted_profile_lut()?;
         let profile_lut = profile_lut.as_ref().map(|lut| lut.path.as_path());
         let (staging, encoded) = self.create_staging()?;
 
@@ -642,7 +639,7 @@ impl VideoProcessor {
     }
 
     /// The unstabilized route: one ffmpeg command, written to `output`. Sound
-    /// must not stop a stitch: if it fails with sound, it is made without.
+    /// must not stop a stitch: if that is why it fails, it is made without.
     fn encode(
         &self,
         mut probes: Vec<Probe>,
@@ -652,47 +649,56 @@ impl VideoProcessor {
     ) -> Result<()> {
         let has_sound = |probes: &[Probe]| probes.iter().any(|clip| clip.info.has_audio);
         if probes.len() > 1 && has_sound(&probes) {
-            let result = self.prepare_stitch_audio(&mut probes).and_then(|()| {
-                let sound = has_sound(&probes);
-                if sound {
-                    self.encode_once(&probes, profile_lut, output, bar)?;
-                }
-                Ok(sound)
-            });
-            match result {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(e) => {
-                    ensure_not_interrupted()?;
-                    log::warn!("Stitching with sound failed; stitching without it: {e:#}");
-                    bar.restart();
-                    probes
-                        .iter_mut()
-                        .for_each(|clip| clip.info.has_audio = false);
-                }
+            let result = self
+                .prepare_stitch_audio(&mut probes)
+                .and_then(|()| self.command(&probes, profile_lut, output));
+            let error = match result {
+                Ok(_) if !has_sound(&probes) => None,
+                Ok(cmd) => match cmd.execute(bar.step("Processing")) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        ensure_not_interrupted()?;
+                        if !cmd.sound_is_to_blame() {
+                            return Err(e);
+                        }
+                        Some(e)
+                    }
+                },
+                Err(e) => Some(e),
+            };
+            if let Some(e) = error {
+                ensure_not_interrupted()?;
+                log::warn!("Stitching with sound failed; stitching without it: {e:#}");
+                bar.restart();
+                probes
+                    .iter_mut()
+                    .for_each(|clip| clip.info.has_audio = false);
+                return self
+                    .command(&probes, profile_lut, output)
+                    .and_then(|cmd| cmd.execute(bar.step("Processing")))
+                    .with_context(|| format!("Stitching failed with sound ({e:#}) and without"));
             }
         }
-        self.encode_once(&probes, profile_lut, output, bar)
+        self.command(&probes, profile_lut, output)?
+            .execute(bar.step("Processing"))
     }
 
-    fn encode_once(
+    /// The command of [`encode`](Self::encode).
+    fn command(
         &self,
         probes: &[Probe],
         profile_lut: Option<&Path>,
         output: &Path,
-        bar: &Bar,
-    ) -> Result<()> {
-        let cmd = self
+    ) -> Result<FFmpegCommand> {
+        Ok(self
             .plan(&ProbedInputs {
                 infos: probes.iter().map(|clip| clip.info.clone()).collect(),
-                stitch_fps: base_rate(&probes[0]),
+                stitch_fps: stitch_rate(&probes[0]),
                 target_fps: self.resolve_target_fps(&probes[0])?,
                 profile_lut: profile_lut.map(Path::to_path_buf),
             })?
             .films(probes.iter().map(|clip| clip.film.clone()).collect())
-            .output(output);
-
-        cmd.execute(bar.step("Processing"))
+            .output(output))
     }
 
     /// Complete what the probe says about the sound and the picture of stitched
@@ -959,12 +965,7 @@ impl VideoProcessor {
         if !self.auto_rotate {
             cmd = cmd.disable_autorotate();
         }
-        if let Some(ref scale_str) = self.scale {
-            let Some((width, height)) = parse_scale(scale_str) else {
-                bail!(
-                    "Malformed --scale {scale_str:?}; expected e.g. \"1920x1080\" or \"1920:-1\""
-                );
-            };
+        if let Some((width, height)) = self.scale.as_deref().and_then(parse_scale) {
             cmd = cmd.scale(width, height);
         }
 
@@ -1102,23 +1103,15 @@ impl VideoProcessor {
         if let Some(hue_shift) = self.hue_shift {
             cmd = cmd.hue_shift(hue_shift);
         }
-        if let Some(balance) = self.color_balance {
-            cmd = cmd.color_balance(
-                (balance.0, balance.1, balance.2),
-                (balance.3, balance.4, balance.5),
-                (balance.6, balance.7, balance.8),
-            );
+        let balance = self.color_balance.as_deref().and_then(parse_color_balance);
+        if let Some([shadows, midtones, highlights]) = balance {
+            cmd = cmd.color_balance(shadows.into(), midtones.into(), highlights.into());
         }
         if let Some(ref selective) = self.selective_color {
             cmd = cmd.selective_color(selective);
         }
-        if let Some(ref scale_str) = self.scale {
-            match parse_scale(scale_str) {
-                Some((width, height)) => cmd = cmd.scale(width, height),
-                None => log::warn!(
-                    "Ignoring malformed --scale {scale_str:?}; expected e.g. \"1920x1080\" or \"1920:-1\""
-                ),
-            }
+        if let Some((width, height)) = self.scale.as_deref().and_then(parse_scale) {
+            cmd = cmd.scale(width, height);
         }
         cmd
     }
@@ -1153,13 +1146,6 @@ impl VideoProcessor {
             rate: self.effective_rate()?,
             threads: self.threads,
         };
-        // High-quality intermediates so the extra encode generation before the
-        // warp does not visibly degrade the grade.
-        let inter_crf = match enc.rate {
-            Some(RateControl::Crf(crf)) => crf.min(16),
-            _ => 16,
-        };
-        let inter_rate = Some(RateControl::Crf(inter_crf)).filter(|rate| rate.suits(enc.codec));
 
         let tmp = private_temp_dir("speedy-stab-", &std::env::temp_dir())?;
 
@@ -1168,7 +1154,7 @@ impl VideoProcessor {
         let infos: Vec<_> = probes.iter().map(|clip| clip.info.clone()).collect();
         let stitch = (infos.len() > 1).then(|| {
             let size = common_dimensions(&infos, self.auto_rotate);
-            (size, base_rate(&probes[0]))
+            (size, stitch_rate(&probes[0]))
         });
         let mut segments = Vec::with_capacity(infos.len());
         let mut streams = Vec::with_capacity(infos.len());
@@ -1184,7 +1170,7 @@ impl VideoProcessor {
             let graded = tmp.path().join(format!("graded_{i}.mkv"));
             let mut cmd = FFmpegCommand::new(absolutize(clip), &graded)
                 .video_codec(enc.codec)
-                .rate_control(inter_rate)
+                .rate_control(intermediate_rate(&enc))
                 .films(vec![film.clone()])
                 .total_duration(total_length(&infos[i..=i]) / self.speed_multiplier)
                 .video_only()
@@ -1349,27 +1335,42 @@ fn total_length(infos: &[VideoInfo]) -> f64 {
     }
 }
 
-/// The frame rate that stitched clips get: that of the first one.
-fn base_rate(clip: &Probe) -> String {
-    clip.base_rate.clone().unwrap_or_else(|| "0".to_string())
+/// The frame rate that stitched clips get: that of the first one. The base rate
+/// is exact for a constant rate. For a variable one it can be the finest time
+/// step, such as 1000 a second; then the average is the real rate.
+fn stitch_rate(clip: &Probe) -> String {
+    let value = |rate: &Option<String>| rate.as_deref().and_then(rate_value);
+    let variable = matches!(
+        (value(&clip.base_rate), value(&clip.average_rate)),
+        (Some(base), Some(average)) if base > 120.0 && base > 1.5 * average
+    );
+    let base = clip.base_rate.clone().filter(|_| !variable);
+    base.or_else(|| clip.average_rate.clone())
+        .unwrap_or_else(|| "0".to_string())
 }
 
-/// The compiled-in LUT `name`, written to a private temp dir (ffmpeg's `lut3d`
-/// reads a file). `None` when there is no such LUT or it cannot be written.
-fn embedded_lut(name: &str) -> Option<ProfileLut> {
-    let (_, content) = EMBEDDED_LUTS.iter().find(|(n, _)| *n == name)?;
-    let write = || -> Result<ProfileLut> {
-        let dir = private_temp_dir("speedy-lut-", &std::env::temp_dir())?;
-        let path = dir.path().join(name);
-        std::fs::write(&path, content)?;
-        Ok(ProfileLut {
-            path,
-            _temp: Some(dir),
-        })
+/// The rate control of the graded clip that is then stabilized: high quality, so
+/// that the extra encode does not visibly degrade the grade. An encoder without
+/// a CRF gets the bitrate that was asked for.
+fn intermediate_rate(enc: &stabilize::EncodeOpts) -> Option<RateControl> {
+    let crf = match enc.rate {
+        Some(RateControl::Crf(crf)) => crf.min(16),
+        _ => 16,
     };
-    write()
-        .inspect_err(|e| log::warn!("Could not write out the built-in {name}: {e:#}"))
-        .ok()
+    Some(RateControl::Crf(crf))
+        .filter(|rate| rate.suits(enc.codec))
+        .or(enc.rate)
+}
+
+/// Write a compiled-in LUT to a private temp dir: ffmpeg's `lut3d` reads a file.
+fn write_lut(name: &str, content: &str) -> Result<ProfileLut> {
+    let dir = private_temp_dir("speedy-lut-", &std::env::temp_dir())?;
+    let path = dir.path().join(name);
+    std::fs::write(&path, content)?;
+    Ok(ProfileLut {
+        path,
+        _temp: Some(dir),
+    })
 }
 
 /// Freshly created with a random name, so no other user can plant links in it,
@@ -1508,9 +1509,22 @@ fn validate_selective_color(spec: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parse `"rs:gs:bs,rm:gm:bm,rh:gh:bh"`: shadows, midtones and highlights, each
+/// value from -1 to 1.
+fn parse_color_balance(spec: &str) -> Option<[[f32; 3]; 3]> {
+    let triple = |part: &str| -> Option<[f32; 3]> {
+        let values: Option<Vec<f32>> = part
+            .split(':')
+            .map(|v| v.trim().parse().ok().filter(|v| (-1.0..=1.0).contains(v)))
+            .collect();
+        values?.try_into().ok()
+    };
+    let triples: Option<Vec<_>> = spec.split(',').map(triple).collect();
+    triples?.try_into().ok()
+}
+
 /// Parse a `--scale` spec (`"WxH"` or `"W:H"`; `-1` = auto height). Returns
-/// `None` for malformed input so the caller can warn instead of silently
-/// dropping it.
+/// `None` for malformed input, which [`VideoProcessor::validate`] refuses.
 fn parse_scale(spec: &str) -> Option<(i32, i32)> {
     let (w, h) = spec.split_once('x').or_else(|| spec.split_once(':'))?;
     let width: i32 = w.trim().parse().ok()?;
@@ -1671,7 +1685,7 @@ mod tests {
         }
         let processor =
             VideoProcessor::new("in.mp4", "out.mp4").input_color(crate::InputColor::SLog);
-        assert!(processor.get_profile_lut().is_none());
+        assert!(processor.get_profile_lut().unwrap().is_none());
     }
 
     #[test]
@@ -1729,6 +1743,46 @@ mod tests {
             p.resolve_target_fps(&clip()).is_err(),
             "an invalid --output-fps must error"
         );
+    }
+
+    #[test]
+    fn stitch_rate_is_the_real_one() {
+        for (base, average, expected) in [
+            // A variable rate, whose base rate is only its finest time step.
+            (Some("1000/1"), Some("30/1"), "30/1"),
+            // One that a camera can have. Not every format takes any average.
+            (Some("25/1"), Some("250/19"), "25/1"),
+            // A constant rate, whose average is off by the length of the clip.
+            (Some("60000/1001"), Some("59950/1001"), "60000/1001"),
+            (Some("60/1"), None, "60/1"),
+            (None, Some("30/1"), "30/1"),
+        ] {
+            let clip = Probe {
+                base_rate: base.map(str::to_string),
+                average_rate: average.map(str::to_string),
+                ..clip()
+            };
+            assert_eq!(stitch_rate(&clip), expected, "{base:?}, {average:?}");
+        }
+    }
+
+    #[test]
+    fn intermediate_rate_falls_back_to_the_requested_bitrate() {
+        use RateControl::{Bitrate, Crf};
+        for (codec, rate, expected) in [
+            ("mpeg4", Some(Bitrate(20)), Some(Bitrate(20))),
+            ("h264_nvenc", Some(Bitrate(20)), Some(Bitrate(20))),
+            ("libx264", Some(Bitrate(20)), Some(Crf(16))),
+            ("libx264", Some(Crf(23)), Some(Crf(16))),
+            ("prores_ks", None, None),
+        ] {
+            let enc = stabilize::EncodeOpts {
+                codec,
+                rate,
+                threads: None,
+            };
+            assert_eq!(intermediate_rate(&enc), expected, "{codec}, {rate:?}");
+        }
     }
 
     #[test]
@@ -1854,10 +1908,32 @@ mod tests {
                 "{balance}: {error}"
             );
         }
-        // Rec.709 output keeps warning and ignoring a malformed value.
-        let sdr = VideoProcessor::new("in.mp4", "out.mp4").color_balance_str("oops");
-        assert!(sdr.validate().is_ok());
-        assert_eq!(sdr.color_balance, None);
+    }
+
+    #[test]
+    fn malformed_color_balance_and_scale_are_refused() {
+        let new = || VideoProcessor::new("in.mp4", "out.mp4");
+        for (balance, valid) in [
+            ("-0.05:0.05:0.1,0:0:-0.05,0.05:-0.05:-0.1", true),
+            ("oops", false),
+            // Not to be read as 0.1:0.2:0.3.
+            ("0.1:oops:0.2:0.3,0:0:0,0:0:0", false),
+            ("0:0:0,0:0:0", false),
+            ("2:0:0,0:0:0,0:0:0", false),
+            ("NaN:0:0,0:0:0,0:0:0", false),
+        ] {
+            let result = new().color_balance_str(balance).validate();
+            assert_eq!(result.is_ok(), valid, "{balance}: {result:?}");
+        }
+        let hdr = || {
+            new()
+                .input_color(crate::InputColor::DjiDLogDGamut)
+                .output_color(crate::OutputColor::Rec2100Hlg)
+        };
+        for (route, processor) in [("Rec.709", new()), ("HDR", hdr())] {
+            let result = processor.scale("1920").validate();
+            assert!(result.is_err(), "{route}");
+        }
     }
 
     #[test]

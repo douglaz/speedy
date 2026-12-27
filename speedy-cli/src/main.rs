@@ -141,7 +141,7 @@ struct Args {
     sharpen: Option<f32>,
 
     /// Apply vibrance for intelligent saturation (-2.0 to 2.0, protects skin tones)
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     vibrance: Option<f32>,
 
     /// Remove atmospheric haze at the given strength (~0.5 medium, 1.0 strong).
@@ -156,12 +156,12 @@ struct Args {
     curves: Option<String>,
 
     /// Adjust hue in degrees (-180 to 180)
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     hue_shift: Option<f32>,
 
     /// Color balance: shadows,midtones,highlights as r:g:b values (-1 to 1)
     /// Example: "0.1:-0.1:0,0:0:0,-0.1:0:0.1"
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     color_balance: Option<String>,
 
     /// Selective color adjustment for specific color ranges, as
@@ -171,7 +171,7 @@ struct Args {
     selective_color: Option<String>,
 
     /// Scale video resolution (e.g., "1920x1080", "1920:-1" for auto height)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     scale: Option<String>,
 
     /// List available presets
@@ -1070,6 +1070,22 @@ mod tests {
     }
 
     #[test]
+    fn negative_values_need_no_equals_sign() -> Result<()> {
+        for [flag, value] in [
+            ["--vibrance", "-0.5"],
+            ["--hue-shift", "-30"],
+            ["--color-balance", "-0.1:0:0,0:0:0,0:0:0"],
+            ["--scale", "-1:720"],
+        ] {
+            parse(&with(&SINGLE, &[flag, value])).with_context(|| format!("{flag} {value}"))?;
+        }
+        // Where the value was forgotten, the next flag is not one.
+        let error = error_of(&with(&SINGLE, &["--scale", "--hw-accel"]));
+        assert!(error.contains("Malformed --scale"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn one_rate_control_the_requested_one() -> Result<()> {
         // Flags, then the only rate option in the command.
         for (flags, expected) in [
@@ -1461,7 +1477,7 @@ mod tests {
 
     #[test]
     fn hdr_rejects_everything_outside_the_aces_grade() {
-        let cases: [(&[&str], &str); 14] = [
+        let cases: [(&[&str], &str); 13] = [
             (
                 &["--stabilize"],
                 "HDR output requires a 10-bit-safe pipeline. The current vidstab backend is 8-bit only. Use --no-stabilize.",
@@ -1485,11 +1501,6 @@ mod tests {
             ),
             (
                 &["--color-balance", "0.1:-0.1:0,0:0:0,-0.1:0:0.1"],
-                "--color-balance is not available with HDR output",
-            ),
-            // A value that does not parse is refused just the same.
-            (
-                &["--color-balance", "oops"],
                 "--color-balance is not available with HDR output",
             ),
             (

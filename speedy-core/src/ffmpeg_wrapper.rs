@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -141,9 +141,41 @@ pub(crate) fn follow(
         let told = |line: &&str| !line.is_empty() && !line.starts_with(' ');
         let lines: Vec<_> = messages.lines().filter(told).collect();
         let last = lines[lines.len().saturating_sub(30)..].join("\n");
-        bail!("FFmpeg failed ({status}). Its last messages:\n{last}");
+        return Err(Failed { status, last }.into());
     }
     Ok(())
+}
+
+/// An FFmpeg that [`follow`] saw end without success.
+#[derive(Debug)]
+struct Failed {
+    status: ExitStatus,
+    last: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Self { status, last } = self;
+        write!(f, "FFmpeg failed ({status}). Its last messages:\n{last}")
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// Whether `error` is a crash of FFmpeg, which another run may not have. What
+/// FFmpeg reports itself, such as an unknown filter, comes again.
+pub(crate) fn may_recover(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Failed>().is_some_and(|failed| {
+        #[cfg(unix)]
+        return std::os::unix::process::ExitStatusExt::signal(&failed.status).is_some();
+        // Windows ends a crashed process with an error of its own (`NTSTATUS`),
+        // 0xC0000005 for example. FFmpeg's errors are small negative numbers.
+        #[cfg(not(unix))]
+        return failed
+            .status
+            .code()
+            .is_some_and(|code| (0xC000_0000..0xD000_0000).contains(&(code as u32)));
+    })
 }
 
 /// Turn events into calls of `callback`, until there are no more. It gets the
@@ -1106,6 +1138,16 @@ impl FFmpegCommand {
             }
         }
 
+        self.add_encoders(&mut cmd);
+
+        // Output file (passed as an OsStr to support non-UTF-8 paths)
+        cmd.arg(&self.output);
+
+        cmd
+    }
+
+    /// Add the options that say how the output is encoded.
+    fn add_encoders(&self, cmd: &mut Command) {
         // Video codec, with the pixel format pinned at the encoder too. The
         // `format=` filter only rides along when there is a filter chain to carry
         // it, so a filter-free encode (e.g. `--codec h265` with no adjustments,
@@ -1113,7 +1155,7 @@ impl FFmpegCommand {
         // emit Main from an 8-bit source instead of Main 10.
         if let Some(ref codec) = self.video_codec {
             cmd.args(["-c:v", codec]);
-            cmd.args(["-pix_fmt", out_fmt]);
+            cmd.args(["-pix_fmt", self.output_pixel_format()]);
             // x265 defaults to open GOPs: every keyframe after the first is a
             // CRA whose leading frames reference the previous GOP. YouTube cuts
             // uploads at keyframes and transcodes the pieces separately, and on
@@ -1157,11 +1199,79 @@ impl FFmpegCommand {
         for arg in &self.extra_args {
             cmd.arg(arg);
         }
+    }
 
-        // Output file (passed as an OsStr to support non-UTF-8 paths)
-        cmd.arg(&self.output);
+    /// Whether the sound is why this stitch failed: whether a moment of black in
+    /// its place, written nowhere, fails with all of the sound and works without.
+    /// So a full disk is no reason, and neither is a crash.
+    pub(crate) fn sound_is_to_blame(&self) -> bool {
+        // The extension tells FFmpeg the format. Windows itself takes a file with
+        // the name NUL for its null device.
+        let Ok(dir) = tempfile::tempdir() else {
+            return false;
+        };
+        let mut nowhere = dir.path().join("NUL");
+        if let Some(extension) = self.output.extension() {
+            nowhere.set_extension(extension);
+        }
+        #[cfg(unix)]
+        if std::os::unix::fs::symlink("/dev/null", &nowhere).is_err() {
+            return false;
+        }
+        let test = |sound| {
+            let mut command = self.black(sound, &nowhere);
+            follow(&mut command, Length::Seconds(0.0), |_, _| {})
+        };
+        log::info!("The stitch failed; testing its sound");
+        test(false).is_ok() && test(true).is_err_and(|e| e.is::<Failed>() && !may_recover(&e))
+    }
 
-        cmd
+    /// The command of this stitch with a moment of black as the picture.
+    fn black(&self, sound: bool, output: &Path) -> Command {
+        let mut command = tool("ffmpeg");
+        if let Some(dir) = &self.working_dir {
+            command.current_dir(dir);
+        }
+        command.arg("-y").args(PROGRESS);
+        // The options of the output can refer to them, with sound or without.
+        for input in &self.inputs {
+            command.arg("-i").arg(input);
+        }
+
+        let size = self.concat_normalize.as_ref();
+        let size = size.map_or(String::new(), |(w, h, fps)| format!(":s={w}x{h}:r={fps}"));
+        // Half a second after the change of speed, or more.
+        let length = 0.5 * self.speed.max(1.0);
+        let mut picture = vec![format!("color=black:d={length}{size}")];
+        picture.extend_from_slice(&self.video_filters);
+        let mut graph = format!(
+            "{picture},format={format}[v]",
+            picture = picture.join(","),
+            format = self.output_pixel_format()
+        );
+        if sound {
+            let mut parts = String::new();
+            for (i, clip) in self.concat_audio.iter().enumerate() {
+                graph.push_str(&format!(";{sound}[a{i}]", sound = clip.stitched(i)));
+                parts.push_str(&format!("[a{i}]"));
+            }
+            let n = self.concat_audio.len();
+            graph.push_str(&format!(";{parts}concat=n={n}:v=0:a=1"));
+            for filter in &self.audio_filters {
+                graph.push_str(&format!(",{filter}"));
+            }
+            graph.push_str("[a]");
+        }
+        command.args(["-filter_complex", &graph, "-map", "[v]"]);
+        if sound {
+            command.args(["-map", "[a]"]);
+        }
+        self.add_encoders(&mut command);
+        // The encoder can hold back the short picture until much of the sound is
+        // written. FLV then refuses pictures that begin before zero, as those of a
+        // stream with B-frames do.
+        command.args(["-bf", "0"]).arg(output);
+        command
     }
 
     /// Execute the FFmpeg command with progress tracking.

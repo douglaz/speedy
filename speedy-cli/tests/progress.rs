@@ -141,11 +141,11 @@ fn a_failed_run_does_not_get_to_100_percent() -> Result<()> {
     Ok(())
 }
 
-/// The first attempt, with sound, fails halfway through the 32 s.
+/// Sound fails halfway through the 32 s.
 #[test]
 fn the_bar_does_not_go_back_when_a_stitch_is_made_again() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let hook = "mkdir failed 2>/dev/null && { echo out_time_us=16000000; sleep 1; exit 1; }";
+    let hook = "case \"$*\" in *'[a]'*) echo out_time_us=16000000; sleep 1; exit 1;; esac";
     let args = "-i clip.mp4 clip.mp4 -o out.mp4";
     let (success, drawings) = hooked(dir.path(), hook, args)?;
     ensure!(success, "{drawings:#?}");

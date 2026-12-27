@@ -378,21 +378,35 @@ pub(crate) fn hdr_filters(
 /// cannot work without. speedy shells out to whatever ffmpeg is installed, and
 /// stock builds do not enable OpenColorIO.
 pub fn ensure_ocio_filter() -> Result<()> {
+    check_filter_listing(&filter_listing()?)
+}
+
+/// What `ffmpeg -filters` prints.
+pub(crate) fn filter_listing() -> Result<String> {
     let output = tool("ffmpeg")
         .args(["-hide_banner", "-filters"])
-        .stderr(std::process::Stdio::null())
         .output()
         .context("Failed to run ffmpeg to list its filters")?;
-    check_filter_listing(&String::from_utf8_lossy(&output.stdout))
+    ensure!(
+        output.status.success(),
+        "ffmpeg could not list its filters ({status}): {stderr}",
+        status = output.status,
+        stderr = String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether `filter` is in a [`filter_listing`].
+pub(crate) fn listed(listing: &str, filter: &str) -> bool {
+    listing
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(filter))
 }
 
 /// Look for the `ocio` filter in `ffmpeg -filters` output.
 fn check_filter_listing(listing: &str) -> Result<()> {
-    let has_ocio = listing
-        .lines()
-        .any(|line| line.split_whitespace().nth(1) == Some("ocio"));
     ensure!(
-        has_ocio,
+        listed(listing, "ocio"),
         "HDR output needs an ffmpeg built with the OpenColorIO `ocio` filter \
          (--enable-libopencolorio), and the ffmpeg on PATH does not have it. Run speedy inside \
          this repository's Nix dev shell (`nix develop`), whose ffmpeg build includes it."
