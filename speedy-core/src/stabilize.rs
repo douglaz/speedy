@@ -20,6 +20,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use crate::ffmpeg_wrapper::{
     Length, PROGRESS, absolutize, count_packets, ensure_not_interrupted, follow, is_mp4_family,
@@ -159,6 +160,24 @@ pub(crate) fn detect_with(
     )))
 }
 
+/// Options that keep every frame of an MP4 or MOV, at its own time. Left to itself,
+/// FFmpeg before 7.0 makes the rate constant: it repeats frames, and leaves others
+/// out. Not for every format: MXF, for one, has no times, and would play too fast.
+fn keep_frames(output: &Path) -> Vec<String> {
+    if !is_mp4_family(output) {
+        return Vec::new();
+    }
+    // FFmpeg 5.1 brought a new name for the option, and 9.1 ends without it.
+    let known = tool("ffmpeg")
+        .args(["-fps_mode", "passthrough", "-version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let option = if known { "-fps_mode" } else { "-vsync" };
+    vec![option.to_string(), "passthrough".to_string()]
+}
+
 /// Pass 2: warp the frames with the detected transforms and encode.
 ///
 /// Retried until the output's frame count matches the input — guarding against
@@ -206,6 +225,7 @@ pub(crate) fn transform_with(
         smoothing = params.smoothing,
     );
     let output_abs = absolutize(output);
+    let keep_frames = keep_frames(&output_abs);
     let mut reason = anyhow!("the output is not complete");
     for attempt in 1..=attempts {
         let mut cmd = FFmpegCommand::new(&input_abs, &output_abs)
@@ -213,6 +233,7 @@ pub(crate) fn transform_with(
             .films(vec![film.clone()])
             .video_codec(enc.codec)
             .rate_control(enc.rate)
+            .custom_args(keep_frames.clone())
             .video_only()
             .overwrite();
         if let Some(dir) = work_dir(trf) {

@@ -688,7 +688,7 @@ mod tests {
                     "-i",
                     "/clips/a.mp4",
                     "-filter_complex",
-                    "[0:v]setpts=PTS/2,fps=30/1,format=yuv420p[v]; [0:a]atempo=2[a]",
+                    "[0:v]setpts=PTS/2,fps=30/1,format=yuv420p[v]; [0:a]aresample=async=1:min_hard_comp=0.03:first_pts=0,atempo=2[a]",
                     "-map",
                     "[v]",
                     "-map",
@@ -828,7 +828,7 @@ mod tests {
                     "-i",
                     "/clips/a.mp4",
                     "-filter_complex",
-                    "[0:v]setpts=PTS/10,fps=30/1,lut3d=file='mavic4_pro_dlog_to_rec709.cube',curves=all='0.050/0 1/1',eq=contrast=1.075:saturation=1.175:gamma=1.030,vibrance=intensity=0.450,format=yuv420p[v]; [0:a]atempo=2.0,atempo=2.0,atempo=2.0,atempo=1.25[a]",
+                    "[0:v]setpts=PTS/10,fps=30/1,lut3d=file='mavic4_pro_dlog_to_rec709.cube',curves=all='0.050/0 1/1',eq=contrast=1.075:saturation=1.175:gamma=1.030,vibrance=intensity=0.450,format=yuv420p[v]; [0:a]aresample=async=1:min_hard_comp=0.03:first_pts=0,atempo=2.0,atempo=2.0,atempo=2.0,atempo=1.25[a]",
                     "-map",
                     "[v]",
                     "-map",
@@ -1348,7 +1348,12 @@ mod tests {
                 "{graph}"
             );
             // Audio follows the speed change, as on the SDR route.
-            assert!(graph.ends_with("; [0:a]atempo=2.0,atempo=2[a]"), "{graph}");
+            assert!(
+                graph.ends_with(
+                    "; [0:a]aresample=async=1:min_hard_comp=0.03:first_pts=0,atempo=2.0,atempo=2[a]"
+                ),
+                "{graph}"
+            );
         }
         Ok(())
     }
