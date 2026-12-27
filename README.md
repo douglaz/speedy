@@ -196,4 +196,5 @@ Issues and pull requests are welcome.
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The libraries
+in the released programs have their own: see `THIRD-PARTY-LICENSES` next to them.

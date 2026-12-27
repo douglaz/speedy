@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Pack each BINARIES/speedy-PLATFORM/speedy[.exe] with the README and the licences into
-# OUT/speedy-PLATFORM.tar.gz (.zip for Windows), and list the checksums in OUT/SHA256SUMS.
-# OUT must not exist yet.
-# Usage: package.sh BINARIES OUT
+# Pack each BINARIES/speedy-PLATFORM/speedy[.exe] with the README, speedy's licences and the file
+# THIRD_PARTY_LICENSES into OUT/speedy-PLATFORM.tar.gz (.zip for Windows), and list the checksums
+# in OUT/SHA256SUMS. OUT must not exist yet.
+# Usage: package.sh BINARIES THIRD_PARTY_LICENSES OUT
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-mkdir "$2"
-out=$(cd "$2" && pwd)
+licenses=$(realpath "$2")
+mkdir "$3"
+out=$(cd "$3" && pwd)
 cd "$1"
 
 # Each of these is tested before the release. Nothing may be missing, or come along untested.
@@ -20,6 +21,7 @@ fi
 
 for name in "${names[@]}"; do
   install -m 644 "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$name/"
+  install -m 644 "$licenses" "$name/THIRD-PARTY-LICENSES"
   if [[ $name == speedy-windows-* ]]; then
     # The test machine has Microsoft's C++ runtime, a user's may not.
     libraries=$(objdump -p "$name/speedy.exe" | grep 'DLL Name')

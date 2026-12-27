@@ -113,6 +113,16 @@
           };
         };
 
+        # The licences of the libraries in the programs for all systems, for the release archives.
+        packages.third-party-licenses = pkgs.runCommand "third-party-licenses" {
+          nativeBuildInputs = [ rustToolchain ];
+          crates = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+        } ''
+          export CARGO_HOME=$PWD
+          cd ${./.}
+          bash .github/release/third-party-licenses.sh "$crates" ${rustToolchain} ${pkgs.musl.src} > $out
+        '';
+
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
             bashInteractive
