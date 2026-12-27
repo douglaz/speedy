@@ -231,7 +231,7 @@ pub(crate) fn transform_with(
     // so relative paths would otherwise resolve against that, not the cwd.
     let input_abs = absolutize(input);
     let film = probe(&input_abs)?.film;
-    let want = frame_count(&input_abs);
+    let want = count_packets(&input_abs)?;
     // optzoom=1 crops just enough to hide the stabilization borders; the unsharp
     // counters the softening introduced by the warp interpolation. The trailing
     // format is added by FFmpegCommand for encoder compatibility. The .trf is
@@ -270,7 +270,7 @@ pub(crate) fn transform_with(
         let got = frame_count(&output_abs);
         ensure_not_interrupted()?;
         match ran {
-            Ok(()) if want.is_some() && got == want => return Ok(()),
+            Ok(()) if got == Some(want) => return Ok(()),
             Ok(()) => {}
             Err(e) if may_recover(&e) => reason = e,
             Err(e) => {
@@ -281,7 +281,7 @@ pub(crate) fn transform_with(
             }
         }
         log::warn!(
-            "vidstabtransform attempt {attempt}/{attempts} for {path}: expected {want:?} frames, got {got:?}; retrying",
+            "vidstabtransform attempt {attempt}/{attempts} for {path}: expected {want} frames, got {got:?}; retrying",
             path = input.display()
         );
     }

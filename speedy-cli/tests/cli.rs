@@ -564,6 +564,19 @@ fn a_picture_that_cannot_be_checked_is_not_replaced() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn frames_that_cannot_be_counted_are_not_stabilized_in_vain() -> Result<()> {
+    let dir = clips()?;
+    let run = hooked(dir.path(), r#"case "$*" in *count_packets*) exit 1;; esac"#)?
+        .args(["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])
+        .output()?;
+    let log = stderr(&run);
+    assert!(!run.status.success(), "{log}");
+    assert!(!log.contains("vidstabtransform"), "{log}");
+    Ok(())
+}
+
 #[test]
 fn a_missing_lut_is_named() -> Result<()> {
     let dir = clips()?;
