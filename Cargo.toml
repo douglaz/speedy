@@ -30,9 +30,6 @@ rustix = { version = "1.1", features = ["fs"] }
 # Clean-up on Ctrl-C
 signal-hook = { version = "0.4", default-features = false }
 
-# Text processing
-regex = "1.12"
-
 # CLI
 clap = { version = "4.5", features = ["derive"] }
 

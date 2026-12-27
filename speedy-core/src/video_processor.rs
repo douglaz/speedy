@@ -842,7 +842,7 @@ impl VideoProcessor {
 
         let stitch_plan = if self.inputs.len() > 1 {
             let infos = &probed.infos;
-            let total: f64 = infos.iter().map(|i| i.duration).sum();
+            let total = total_length(infos);
             let (width, height) = common_dimensions(infos, self.auto_rotate);
             log::info!(
                 "Stitching {} clips ({total:.2}s total) at {width}x{height} into {:?}",
@@ -872,7 +872,7 @@ impl VideoProcessor {
         if let Some((width, height, total)) = stitch_plan {
             cmd = cmd
                 .concat_normalize(width, height, &probed.stitch_fps)
-                .total_duration(total);
+                .total_duration(total / self.speed_multiplier);
             if has_audio {
                 let fps = rate_value(&probed.stitch_fps).context("Invalid stitch frame rate")?;
                 let clips = self
@@ -1312,6 +1312,16 @@ fn check_sound(path: &Path, info: &mut VideoInfo) -> Result<()> {
 /// `vidstab`/encoder crashes can be intermittent, leaving a truncated file; we
 /// retry until the pass validates rather than trusting one exit code.
 const RETRY_ATTEMPTS: u32 = 6;
+
+/// The length of the pictures of all clips, or 0 if that of one is unknown.
+fn total_length(infos: &[VideoInfo]) -> f64 {
+    let lengths = infos.iter().map(|i| i.video_duration.unwrap_or(i.duration));
+    if lengths.clone().all(|length| length > 0.0) {
+        lengths.sum()
+    } else {
+        0.0
+    }
+}
 
 /// The frame rate that stitched clips get: that of the first one.
 fn base_rate(clip: &Probe) -> String {

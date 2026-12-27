@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, anyhow, ensure};
-use regex::Regex;
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -40,31 +40,220 @@ pub(crate) fn run(command: &mut Command) -> Result<ExitStatus> {
     Running(command.spawn()?).wait()
 }
 
-/// Like [`Command::output`], but also ended by [`interrupt_flag`].
+/// Like [`Command::output`], but also ended by [`interrupt_flag`], and with no
+/// more than [`Messages`] keeps of standard error.
 pub(crate) fn capture(command: &mut Command) -> Result<Output> {
     ensure_not_interrupted()?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = Running(command.spawn()?);
-    let stdout = read_all(child.0.stdout.take());
-    let stderr = read_all(child.0.stderr.take());
+    let stdout = child.0.stdout.take().context("No standard output")?;
+    let stderr = child.0.stderr.take().context("No standard error")?;
+    let stdout = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        BufReader::new(stdout).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let stderr = read_messages(stderr, |_| {});
     let status = child.wait();
-    let (stdout, stderr) = (stdout.join(), stderr.join());
+    let (stdout, stderr) = (joined(stdout), joined(stderr));
     Ok(Output {
         status: status?,
-        stdout: stdout.map_err(|_| anyhow!("The stdout reader panicked"))??,
-        stderr: stderr.map_err(|_| anyhow!("The stderr reader panicked"))??,
+        stdout: stdout?,
+        stderr: stderr?,
     })
 }
 
-/// Read `pipe` to its end on a thread, so that a full pipe never blocks.
-fn read_all(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            pipe.read_to_end(&mut bytes)?;
+/// Has FFmpeg tell its progress on standard output, for [`follow`], and not in
+/// its messages.
+const PROGRESS: [&str; 3] = ["-nostats", "-progress", "pipe:1"];
+
+/// What the callback of [`follow`] is worked out from.
+enum Event {
+    /// The length of an input, in seconds. NaN if it is unknown.
+    Input(f64),
+    /// How far the output is, in seconds.
+    Output(f64),
+    Success,
+}
+
+/// Run an FFmpeg with the [`PROGRESS`] options to its end, or until
+/// [`interrupt_flag`] is set. For the callback see [`FFmpegCommand::execute`].
+/// `total` is the length of the output in seconds. Without one it is that of the
+/// inputs together, played `speed` times as fast.
+fn follow(
+    command: &mut Command,
+    total: Option<f64>,
+    speed: f64,
+    callback: impl Fn(f64, String) + Send + 'static,
+) -> Result<()> {
+    ensure_not_interrupted()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = Running(command.spawn().context("Failed to spawn FFmpeg process")?);
+    let stdout = child.0.stdout.take().context("No standard output")?;
+    let stderr = child.0.stderr.take().context("No standard error")?;
+
+    // Sending fails only once the callback has panicked, which stops nothing.
+    let (events, received) = mpsc::channel();
+    let inputs = events.clone();
+    let messages = read_messages(stderr, move |line| {
+        if let Some(length) = input_length(line) {
+            let _ = inputs.send(Event::Input(length));
         }
-        Ok(bytes)
+    });
+    let outputs = events.clone();
+    let progress = thread::spawn(move || {
+        read_lines(stdout, |line| {
+            if let Some(time) = output_time(line) {
+                let _ = outputs.send(Event::Output(time));
+            }
+        })?;
+        Ok(Vec::new())
+    });
+    // On a thread of its own, so that FFmpeg never waits for it.
+    let reporter = thread::spawn(move || report(&received, total, speed, callback));
+
+    // With FFmpeg gone, one way or the other, all threads come to an end.
+    let status = child.wait();
+    let (messages, progress) = (joined(messages), joined(progress));
+    if status.as_ref().is_ok_and(ExitStatus::success) {
+        let _ = events.send(Event::Success);
+    }
+    drop(events);
+    if reporter.join().is_err() {
+        log::warn!("The progress callback panicked");
+    }
+    let status = status.context("Failed to wait for FFmpeg process")?;
+    progress?;
+    let messages = messages?;
+    let messages = String::from_utf8_lossy(&messages);
+    if !status.success() {
+        log::debug!("FFmpeg failed with output:\n{messages}");
+        // Encoders print up to 20 lines of statistics after the reason.
+        let lines: Vec<_> = messages.trim_end().lines().collect();
+        let last = lines[lines.len().saturating_sub(30)..].join("\n");
+        bail!("FFmpeg failed ({status}). Its last messages:\n{last}");
+    }
+    Ok(())
+}
+
+/// Turn events into calls of `callback`, until there are no more. It gets the
+/// newest state only, so that a slow one does not fall behind.
+fn report(
+    events: &mpsc::Receiver<Event>,
+    total: Option<f64>,
+    speed: f64,
+    callback: impl Fn(f64, String),
+) {
+    let mut inputs = 0.0;
+    let mut reached = 0.0;
+    while let Ok(event) = events.recv() {
+        let mut output = None;
+        for event in std::iter::once(event).chain(events.try_iter()) {
+            match event {
+                Event::Input(length) => inputs += length,
+                Event::Output(time) => output = Some(time),
+                Event::Success => return callback(100.0, "Processing: 100.0%".to_string()),
+            }
+        }
+        let Some(time) = output else { continue };
+        let total = total.unwrap_or(inputs / speed);
+        if total > 0.0 {
+            // 100% is for success. The length may be a bit off, too.
+            let percent = (time / total * 100.0).min(99.9);
+            if percent > reached {
+                reached = percent;
+                callback(percent, format!("Processing: {percent:.1}%"));
+            }
+        } else {
+            callback(0.0, format!("Processing: {time:.1} s done"));
+        }
+    }
+}
+
+/// The length in a line such as `  Duration: 00:01:02.50, start: 0.000000, ...`,
+/// which FFmpeg prints for each input. NaN if it is `N/A`.
+fn input_length(line: &[u8]) -> Option<f64> {
+    let line = std::str::from_utf8(line).ok()?;
+    let clock = line.trim_start().strip_prefix("Duration: ")?;
+    let clock = clock.split(',').next()?;
+    let add = |sum: f64, part: &str| sum * 60.0 + part.parse().unwrap_or(f64::NAN);
+    Some(clock.split(':').fold(0.0, add))
+}
+
+/// The time in a line such as `out_time_us=1500000`, in seconds. `None` for any
+/// other line, and for `N/A` or 0, before FFmpeg has written something.
+fn output_time(line: &[u8]) -> Option<f64> {
+    let line = std::str::from_utf8(line).ok()?;
+    let time = line.trim_end().strip_prefix("out_time_us=")?;
+    let time: f64 = time.parse().ok()?;
+    (time > 0.0).then_some(time / 1e6)
+}
+
+/// Give `pipe` to `take` line by line to its end, whatever is in it. Long lines
+/// come in parts.
+fn read_lines(pipe: impl Read, mut take: impl FnMut(&[u8])) -> std::io::Result<()> {
+    let mut pipe = BufReader::new(pipe);
+    let mut line = Vec::new();
+    while pipe.by_ref().take(4096).read_until(b'\n', &mut line)? > 0 {
+        take(&line);
+        line.clear();
+    }
+    Ok(())
+}
+
+type Reader = JoinHandle<std::io::Result<Vec<u8>>>;
+
+/// Read messages to their end on a thread, so that a full pipe never blocks, and
+/// return what [`Messages`] keeps of them. Each line goes to `take`, too.
+fn read_messages(
+    pipe: impl Read + Send + 'static,
+    mut take: impl FnMut(&[u8]) + Send + 'static,
+) -> Reader {
+    thread::spawn(move || {
+        let mut messages = Messages::default();
+        read_lines(pipe, |line| {
+            messages.add(line);
+            take(line);
+        })?;
+        Ok(messages.into_bytes())
     })
+}
+
+fn joined(reader: Reader) -> Result<Vec<u8>> {
+    let bytes = reader.join().map_err(|_| anyhow!("A reader panicked"))?;
+    bytes.context("Could not read what the program printed")
+}
+
+/// The first and the last messages of a program, up to 64 KiB with the note on
+/// what is left out: over a damaged file FFmpeg can print gigabytes.
+#[derive(Default)]
+struct Messages {
+    first: Vec<u8>,
+    last: VecDeque<u8>,
+    left_out: usize,
+}
+
+impl Messages {
+    const HALF: usize = 32 * 1024 - 32;
+
+    fn add(&mut self, bytes: &[u8]) {
+        let room = Self::HALF - self.first.len();
+        let (first, last) = bytes.split_at(room.min(bytes.len()));
+        self.first.extend(first);
+        self.last.extend(last);
+        let excess = self.last.len().saturating_sub(Self::HALF);
+        self.last.drain(..excess);
+        self.left_out += excess;
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = self.first;
+        if self.left_out > 0 {
+            bytes.extend(format!("\n[{left} bytes left out]\n", left = self.left_out).bytes());
+        }
+        bytes.extend(self.last);
+        bytes
+    }
 }
 
 /// A process that is killed, if it still runs, and reaped when dropped, so that
@@ -258,9 +447,10 @@ pub struct FFmpegCommand {
     /// options and a `format` restriction that fix how the clip is read and
     /// what reaches the concat filter. Empty leaves both to ffmpeg.
     concat_input_pin: String,
-    /// Known total duration in seconds, used for progress because the concat
-    /// filter does not produce a single `Duration` line FFmpeg can report.
+    /// Known length of the output in seconds, for progress.
     total_duration: Option<f64>,
+    /// How much shorter than the inputs the output is, for progress.
+    speed: f64,
     /// When set, the output carries no audio (audio is neither filtered nor
     /// mapped). Used for stabilization intermediates.
     video_only: bool,
@@ -302,6 +492,7 @@ impl FFmpegCommand {
             concat_audio: Vec::new(),
             concat_input_pin: String::new(),
             total_duration: None,
+            speed: 1.0,
             video_only: false,
             working_dir: None,
             no_autorotate: false,
@@ -331,8 +522,9 @@ impl FFmpegCommand {
         self
     }
 
-    /// Provide a known total duration (seconds) for progress reporting.
-    /// Needed for concat, where FFmpeg cannot report a single Duration line.
+    /// Provide the length of the output in seconds, after any change of speed,
+    /// for the percentages of [`execute`](Self::execute). Without it they count
+    /// on the length of all inputs, by the factor of [`speed`](Self::speed).
     pub fn total_duration(mut self, seconds: f64) -> Self {
         self.total_duration = Some(seconds);
         self
@@ -487,6 +679,7 @@ impl FFmpegCommand {
             return self;
         }
         if multiplier != 1.0 {
+            self.speed *= multiplier;
             // Video speed adjustment. Speed factors are written with `{}`, the
             // shortest exact form, never rounded: 1/6 as 0.1667 stretches the
             // timeline enough to skip a frame every ~5000.
@@ -723,6 +916,11 @@ impl FFmpegCommand {
 
     /// Build the FFmpeg command
     pub fn build(&self) -> Command {
+        self.command(&[])
+    }
+
+    /// The command with more `global` options.
+    fn command(&self, global: &[&str]) -> Command {
         let mut cmd = tool("ffmpeg");
 
         // Run from the configured working directory, if any.
@@ -734,6 +932,7 @@ impl FFmpegCommand {
         if self.overwrite {
             cmd.arg("-y");
         }
+        cmd.args(global);
 
         // Hardware acceleration (applies to the inputs that follow)
         if let Some(ref hw) = self.hw_accel {
@@ -923,115 +1122,28 @@ impl FFmpegCommand {
         cmd
     }
 
-    /// Execute the FFmpeg command with progress tracking
+    /// Execute the FFmpeg command with progress tracking.
+    ///
+    /// The callback gets how much of the output is written, in percent of its
+    /// length, and a text that says the same. The length is that of
+    /// [`total_duration`](Self::total_duration), else that of the inputs by the
+    /// speed; options such as `-t` do not count. The percentage only rises, and
+    /// reaches 100 when FFmpeg has succeeded, and only then. While the length is
+    /// unknown it is 0, and the text tells the seconds that are written.
+    ///
+    /// The calls come from another thread, about two a second, and the last one
+    /// before this returns. FFmpeg does not wait for them: a slow callback
+    /// misses values, and after a panic there are no more calls.
+    ///
+    /// The error of a failed run ends with the last messages of FFmpeg.
     pub fn execute<F>(&self, progress_callback: F) -> Result<()>
     where
         F: Fn(f64, String) + Send + 'static,
     {
-        let mut cmd = self.build();
-        // Progress is parsed from stderr; stdout is unused. Discard it rather
-        // than pipe-without-draining, which could deadlock if ffmpeg writes a
-        // lot to stdout (e.g. a stream muxed to "-").
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-
-        log::info!("Executing FFmpeg command: {:?}", cmd);
-
-        // Debug: print the exact command being run
-        let cmd_string = format!("{:?}", cmd);
-        log::debug!("Raw command: {}", cmd_string);
-
-        ensure_not_interrupted()?;
-        let mut child = Running(cmd.spawn().context("Failed to spawn FFmpeg process")?);
-
-        // Set up progress monitoring
-        let stderr = child
-            .0
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("Failed to capture stderr"))?;
-
-        let (tx, rx) = mpsc::channel();
-
-        // Use the caller-provided duration when available (e.g. concat input,
-        // where FFmpeg cannot report a real Duration line).
-        let total_override = self.total_duration;
-
-        // Spawn thread to read stderr and parse progress
-        let reader_thread = thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            let duration_regex = Regex::new(r"Duration: (\d{2}):(\d{2}):(\d{2})\.(\d{2})").unwrap();
-            let progress_regex = Regex::new(r"time=(\d{2}):(\d{2}):(\d{2})\.(\d{2})").unwrap();
-
-            let mut total_duration: Option<f64> = total_override;
-            let mut all_output = String::new();
-
-            for line in reader.lines().map_while(Result::ok) {
-                all_output.push_str(&line);
-                all_output.push('\n');
-
-                // Parse total duration
-                if total_duration.is_none()
-                    && let Some(caps) = duration_regex.captures(&line)
-                {
-                    let hours: f64 = caps[1].parse().unwrap_or(0.0);
-                    let minutes: f64 = caps[2].parse().unwrap_or(0.0);
-                    let seconds: f64 = caps[3].parse().unwrap_or(0.0);
-                    let centis: f64 = caps[4].parse().unwrap_or(0.0);
-                    total_duration =
-                        Some(hours * 3600.0 + minutes * 60.0 + seconds + centis / 100.0);
-                }
-
-                // Parse current progress
-                if let Some(caps) = progress_regex.captures(&line) {
-                    let hours: f64 = caps[1].parse().unwrap_or(0.0);
-                    let minutes: f64 = caps[2].parse().unwrap_or(0.0);
-                    let seconds: f64 = caps[3].parse().unwrap_or(0.0);
-                    let centis: f64 = caps[4].parse().unwrap_or(0.0);
-                    let current_time = hours * 3600.0 + minutes * 60.0 + seconds + centis / 100.0;
-
-                    if let Some(duration) = total_duration {
-                        let progress = (current_time / duration * 100.0).min(100.0);
-                        let _ = tx.send((progress, line.clone()));
-                    }
-                }
-
-                // Also send the raw line for debugging
-                let _ = tx.send((0.0, line));
-            }
-            all_output
-        });
-
-        // Process progress updates
-        let progress_thread = thread::spawn(move || {
-            while let Ok((progress, _message)) = rx.recv() {
-                if progress > 0.0 {
-                    progress_callback(progress, format!("Processing: {:.1}%", progress));
-                }
-            }
-        });
-
-        // Wait for FFmpeg to complete
-        let status = child.wait();
-
-        // Wait for both threads to finish, interrupted or not, and get all
-        // output. FFmpeg is gone, which ends the first and that the second.
-        let all_output = reader_thread
-            .join()
-            .unwrap_or_else(|_| String::from("Failed to get output"));
-        if progress_thread.join().is_err() {
-            log::warn!("The progress callback panicked");
-        }
-        let status = status.context("Failed to wait for FFmpeg process")?;
-
-        if !status.success() {
-            log::error!("FFmpeg failed with output:\n{}", all_output);
-            anyhow::bail!(
-                "FFmpeg failed with exit code: {:?}. Check logs for details.",
-                status.code()
-            );
-        }
-
-        Ok(())
+        let mut cmd = self.command(&PROGRESS);
+        log::info!("Executing FFmpeg command: {cmd:?}");
+        let total = self.total_duration.filter(|&total| total > 0.0);
+        follow(&mut cmd, total, self.speed, progress_callback)
     }
 }
 
@@ -1054,6 +1166,7 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 pub fn check_ffmpeg() -> Result<String> {
     let output = tool("ffmpeg")
         .arg("-version")
+        .stderr(Stdio::null())
         .output()
         .context("FFmpeg not found. Please install FFmpeg.")?;
 
