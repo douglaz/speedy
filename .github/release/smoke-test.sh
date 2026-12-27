@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Check that an unpacked speedy starts, and joins two clips into a video with picture and sound.
+# Check that an unpacked speedy starts, and joins two clips into a video with both pictures and the
+# sound of both.
 # Needs ffmpeg and ffprobe on PATH.
 # Usage: smoke-test.sh SPEEDY VERSION
 set -euo pipefail
@@ -32,3 +33,15 @@ if [ "$tracks" != "audio video" ]; then
   echo "Expected a sound track and a picture" >&2
   exit 1
 fi
+
+# The clips last a second each.
+for second in 0 1; do
+  frames=$(ffmpeg -nostdin -v error -ss "$second.2" -t 0.6 -i joined.mp4 -map 0:v -f framemd5 - | grep -vc '^#' || true)
+  peak=$(ffmpeg -nostdin -hide_banner -ss "$second.2" -t 0.6 -i joined.mp4 -map 0:a -af volumedetect -f null - 2>&1 |
+    sed -n 's/.*max_volume: -\{0,1\}\([0-9]*\).*/\1/p')
+  echo "Clip $((second + 1)): $frames frames, loudest sound ${peak:-none} dB below the maximum"
+  if [ "$frames" -lt 15 ] || [ "${peak:-99}" -gt 40 ]; then
+    echo "The picture or the sound of clip $((second + 1)) is missing" >&2
+    exit 1
+  fi
+done

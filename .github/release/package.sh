@@ -20,12 +20,18 @@ if [ "$(ls -A)" != "$(printf '%s\n' "${names[@]}")" ]; then
 fi
 
 for name in "${names[@]}"; do
+  program=speedy
+  if [[ $name == speedy-windows-* ]]; then program=speedy.exe; fi
+  if [ "$(ls -A "$name")" != "$program" ]; then
+    echo "Expected only $program in $name" >&2
+    exit 1
+  fi
   install -m 644 "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$name/"
   install -m 644 "$licenses" "$name/THIRD-PARTY-LICENSES"
   if [[ $name == speedy-windows-* ]]; then
     # The test machine has Microsoft's C++ runtime, a user's may not.
     libraries=$(objdump -p "$name/speedy.exe" | grep 'DLL Name')
-    if grep -iE 'vcruntime|msvcp' <<< "$libraries"; then
+    if grep -iE 'vcruntime|msvcp|concrt|vcomp' <<< "$libraries"; then
       echo "speedy.exe needs the Visual C++ runtime" >&2
       exit 1
     fi
