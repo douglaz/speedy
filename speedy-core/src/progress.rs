@@ -24,8 +24,6 @@ pub fn beside_progress_bar(print: impl FnOnce()) {
 /// dropped before that, it disappears. It draws on a terminal only.
 pub(crate) struct Bar {
     bar: ProgressBar,
-    /// Without a percentage, until there is one.
-    unknown: ProgressStyle,
     known: ProgressStyle,
     steps: usize,
     begun: Cell<usize>,
@@ -34,28 +32,26 @@ pub(crate) struct Bar {
 impl Bar {
     pub fn new(steps: usize) -> Result<Self> {
         let known = "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}% {wide_msg}";
-        let bar = Self {
-            bar: ProgressBar::new(100),
-            unknown: ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] {wide_msg}",
-            )?,
+        // Without a percentage, until there is one.
+        let unknown = "{spinner:.green} [{elapsed_precise}] {wide_msg}";
+        let bar = ProgressBar::new(100)
+            .with_style(ProgressStyle::with_template(unknown)?)
+            .with_message("Preparing");
+        // A sign of life also while there is nothing to count.
+        bar.enable_steady_tick(Duration::from_millis(200));
+        *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(bar.downgrade());
+        Ok(Self {
+            bar,
             known: ProgressStyle::with_template(known)?.progress_chars("#>-"),
             steps,
             begun: Cell::new(0),
-        };
-        bar.restart();
-        // A sign of life also while there is nothing to count.
-        bar.bar.enable_steady_tick(Duration::from_millis(200));
-        *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(bar.bar.downgrade());
-        Ok(bar)
+        })
     }
 
-    /// Begin again with the first step.
+    /// Begin again with the first step. The bar waits where it is until the new
+    /// attempt gets there; the text tells how far that is.
     pub fn restart(&self) {
         self.begun.set(0);
-        self.bar.set_style(self.unknown.clone());
-        self.bar.set_position(0);
-        self.bar.set_message("Preparing");
     }
 
     /// Begin the next step, which ends the one before. The result is a callback

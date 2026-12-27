@@ -109,21 +109,43 @@ fn the_bar_goes_once_over_all_steps_of_a_stabilized_run() -> Result<()> {
     assert_honest_bar("-i clip.mp4 --speed 4 --stabilize", &steps)
 }
 
-/// The stand-in says that it wrote more than expected, and then fails.
-#[test]
-fn a_failed_run_does_not_get_to_100_percent() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let dir = dir.path();
+/// Run with a stand-in that runs `hook` before each FFmpeg that writes a file.
+fn hooked(dir: &Path, hook: &str, args: &str) -> Result<(bool, Vec<String>)> {
     let path = std::env::var("PATH")?;
-    let script = format!(
-        "#!/bin/sh\n[ \"$1\" = -y ] && {{ echo out_time_us=99000000; sleep 1; exit 1; }}\nPATH='{path}'\nexec ffmpeg \"$@\"\n"
-    );
+    let script =
+        format!("#!/bin/sh\n[ \"$1\" = -y ] && {{ {hook}; }}\nPATH='{path}'\nexec ffmpeg \"$@\"\n");
     std::fs::create_dir(dir.join("bin"))?;
     std::fs::write(dir.join("bin/ffmpeg"), script)?;
     std::fs::set_permissions(dir.join("bin/ffmpeg"), PermissionsExt::from_mode(0o755))?;
     let path = format!("{bin}:{path}", bin = dir.join("bin").display());
-    let (success, drawings) = on_terminal(dir, "-i clip.mp4 -o out.mp4", &path)?;
+    on_terminal(dir, args, &path)
+}
+
+/// The stand-in says that it wrote more than expected, and then fails.
+#[test]
+fn a_failed_run_does_not_get_to_100_percent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let hook = "echo out_time_us=99000000; sleep 1; exit 1";
+    let (success, drawings) = hooked(dir.path(), hook, "-i clip.mp4 -o out.mp4")?;
     ensure!(!success, "{drawings:#?}");
     assert_eq!(percents(&drawings), [99], "{drawings:#?}");
+    Ok(())
+}
+
+/// The first attempt, with sound, fails halfway through the 32 s.
+#[test]
+fn the_bar_does_not_go_back_when_a_stitch_is_made_again() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let hook = "mkdir failed 2>/dev/null && { echo out_time_us=16000000; sleep 1; exit 1; }";
+    let args = "-i clip.mp4 clip.mp4 -o out.mp4";
+    let (success, drawings) = hooked(dir.path(), hook, args)?;
+    ensure!(success, "{drawings:#?}");
+    let percents = percents(&drawings);
+    assert!(percents.contains(&50), "{percents:?}");
+    assert!(percents.is_sorted(), "{percents:?}");
+    // Once it has shown a percentage, it always does.
+    let bars = drawings.iter().skip_while(|line| !line.contains("] ["));
+    let without = bars.filter(|line| line.contains("[00:") && !line.contains("] ["));
+    assert_eq!(without.count(), 0, "{drawings:#?}");
     Ok(())
 }
