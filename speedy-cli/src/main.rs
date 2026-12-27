@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use speedy_core::{
-    InputColor, LutSpace, OutputColor, Preset, VideoProcessor, check_ffmpeg, ensure_ocio_filter,
-    interrupt_flag, is_output_temp,
+    InputColor, LutSpace, OutputColor, Preset, VideoProcessor, beside_progress_bar, check_ffmpeg,
+    ensure_ocio_filter, interrupt_flag, is_output_temp,
 };
 
 /// Appended to HDR errors when HDR was only reached through the D-Log default,
@@ -206,16 +206,35 @@ fn main() -> Result<()> {
     result
 }
 
+/// Prints log lines above the progress bar, not into it.
+struct Logger(env_logger::Logger);
+
+impl log::Log for Logger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.0.matches(record) {
+            beside_progress_bar(|| self.0.log(record));
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
 fn run() -> Result<()> {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches)?;
 
     // Initialize logging
-    if args.verbose {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
-    } else {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    }
+    let level = if args.verbose { "debug" } else { "info" };
+    let env = env_logger::Env::default().default_filter_or(level);
+    let logger = env_logger::Builder::from_env(env).build();
+    log::set_max_level(logger.filter());
+    log::set_boxed_logger(Box::new(Logger(logger)))?;
 
     // List presets if requested
     if args.list_presets {

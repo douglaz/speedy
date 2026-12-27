@@ -34,12 +34,6 @@ pub(crate) fn tool(program: &str) -> Command {
     command
 }
 
-/// Run `command` to its end, or until [`interrupt_flag`] is set.
-pub(crate) fn run(command: &mut Command) -> Result<ExitStatus> {
-    ensure_not_interrupted()?;
-    Running(command.spawn()?).wait()
-}
-
 /// Like [`Command::output`], but also ended by [`interrupt_flag`], and with no
 /// more than [`Messages`] keeps of standard error.
 pub(crate) fn capture(command: &mut Command) -> Result<Output> {
@@ -65,7 +59,7 @@ pub(crate) fn capture(command: &mut Command) -> Result<Output> {
 
 /// Has FFmpeg tell its progress on standard output, for [`follow`], and not in
 /// its messages.
-const PROGRESS: [&str; 3] = ["-nostats", "-progress", "pipe:1"];
+pub(crate) const PROGRESS: [&str; 3] = ["-nostats", "-progress", "pipe:1"];
 
 /// What the callback of [`follow`] is worked out from.
 enum Event {
@@ -80,7 +74,7 @@ enum Event {
 /// [`interrupt_flag`] is set. For the callback see [`FFmpegCommand::execute`].
 /// `total` is the length of the output in seconds. Without one it is that of the
 /// inputs together, played `speed` times as fast.
-fn follow(
+pub(crate) fn follow(
     command: &mut Command,
     total: Option<f64>,
     speed: f64,
@@ -126,8 +120,8 @@ fn follow(
     progress?;
     let messages = messages?;
     let messages = String::from_utf8_lossy(&messages);
+    log::debug!("Messages of FFmpeg:\n{messages}");
     if !status.success() {
-        log::debug!("FFmpeg failed with output:\n{messages}");
         // Encoders print up to 20 lines of statistics after the reason.
         let lines: Vec<_> = messages.trim_end().lines().collect();
         let last = lines[lines.len().saturating_sub(30)..].join("\n");
@@ -373,13 +367,14 @@ fn atempo_filters(multiplier: f64) -> Vec<String> {
 /// Write the finished `picture` to `output` unchanged, together with the sound
 /// of the clips it was made from, `speed` times as fast and `delay` seconds
 /// late. The sound of a single clip keeps its format, and may go on after the
-/// picture.
+/// picture. For `progress` see [`FFmpegCommand::execute`].
 pub(crate) fn add_sound(
     picture: &Path,
     clips: &[(&Path, StitchAudio)],
     speed: f64,
     delay: f64,
     output: &Path,
+    progress: impl Fn(f64, String) + Send + 'static,
 ) -> Result<()> {
     let mut graph = String::new();
     let mut sound = if let [(_, clip)] = clips {
@@ -401,8 +396,8 @@ pub(crate) fn add_sound(
     graph.push_str(&format!("{sound},asetpts=PTS+{delay}/TB[a]"));
 
     let mut command = tool("ffmpeg");
-    command.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]);
-    command.arg(absolutize(picture));
+    command.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    command.args(PROGRESS).arg("-i").arg(absolutize(picture));
     for (clip, _) in clips {
         command.arg("-i").arg(absolutize(clip));
     }
@@ -417,9 +412,9 @@ pub(crate) fn add_sound(
     if has_extension(output, &["mkv", "webm", "avi", "wmv", "asf"]) {
         command.args(["-avoid_negative_ts", "disabled"]);
     }
-    let status = run(command.arg(absolutize(output)))?;
-    ensure!(status.success(), "FFmpeg failed: {status}");
-    Ok(())
+    let total: f64 = clips.iter().map(|(_, clip)| clip.duration).sum();
+    let command = command.arg(absolutize(output));
+    follow(command, Some(total / speed), 1.0, progress)
 }
 
 /// FFmpeg command builder with fluent interface

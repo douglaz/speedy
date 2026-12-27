@@ -30,3 +30,7 @@ signal-hook = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# A terminal for the progress bar
+rustix = { workspace = true, features = ["pty"] }

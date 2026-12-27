@@ -419,8 +419,9 @@ fn a_replaced_output_keeps_its_group() -> Result<()> {
 #[cfg(unix)]
 const ENDS: [(&str, Option<&str>); 3] = [
     ("exit 1", None),
-    ("exec sleep 60", Some("INT")),
-    ("exec sleep 60", Some("TERM")),
+    // Both pipes stay full.
+    ("exec yes >&2", Some("INT")),
+    ("exec yes", Some("TERM")),
 ];
 
 #[cfg(unix)]

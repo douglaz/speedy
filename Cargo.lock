@@ -461,6 +461,7 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
+ "rustix",
  "signal-hook",
  "speedy-core",
  "tempfile",
