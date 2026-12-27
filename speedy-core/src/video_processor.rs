@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{
     Probe, StitchAudio, absolutize, add_sound, ensure_not_interrupted, first_picture, first_sound,
-    map_film, probe, rate_value, video_span_from_packets,
+    map_film, probe, rate_value, sound_end, video_span_from_packets,
 };
 use crate::progress::Bar;
 use crate::stabilize::{self, VidstabParams};
@@ -861,7 +861,7 @@ impl VideoProcessor {
         .overwrite()
         .preserve_metadata();
 
-        let length = stitch_plan.map_or(info.duration, |(_, _, total)| total);
+        let mut length = stitch_plan.map_or(info.duration, |(_, _, total)| total);
         cmd = cmd.total_duration(length / self.speed_multiplier);
         if let Some((width, height, _)) = stitch_plan {
             cmd = cmd.concat_normalize(width, height, &probed.stitch_fps);
@@ -880,7 +880,8 @@ impl VideoProcessor {
                             duration: (duration * fps).round().max(1.0) / fps,
                         })
                     })
-                    .collect::<Result<_>>()?;
+                    .collect::<Result<Vec<_>>>()?;
+                length = clips.iter().map(|clip| clip.duration).sum();
                 cmd = cmd.concat_audio(clips);
             }
         } else if info.has_audio && self.speed_multiplier != 1.0 && info.audio_offset() != 0.0 {
@@ -910,12 +911,16 @@ impl VideoProcessor {
         }
 
         let target_fps = probed.target_fps.as_deref();
-        if self.color.is_hdr() {
-            self.apply_hdr_grade(cmd, &probed.infos, target_fps)
+        let cmd = if self.color.is_hdr() {
+            self.apply_hdr_grade(cmd, &probed.infos, target_fps)?
         } else {
             // Apply the grade: speed, LUT, dehaze, colour, rotation, scaling, etc.
-            Ok(self.apply_grade(cmd, has_audio, target_fps, probed.profile_lut.as_deref()))
-        }
+            self.apply_grade(cmd, has_audio, target_fps, probed.profile_lut.as_deref())
+        };
+        Ok(match sound_end(length, self.speed_multiplier) {
+            Some(end) if has_audio => cmd.audio_filter(&end),
+            _ => cmd,
+        })
     }
 
     /// The HDR route: geometry on the camera's own 10-bit YUV first (so the
@@ -1279,9 +1284,15 @@ impl VideoProcessor {
             Some(_) => 0.0,
             None => start_of_picture(picture, &map_film("v"))?,
         };
+        // The sound of a single clip may be longer than its picture.
+        let length = match &infos[..] {
+            [clip] => clip.duration,
+            _ => clips.iter().map(|(_, clip)| clip.duration).sum(),
+        };
         add_sound(
             picture,
             &clips,
+            length,
             self.speed_multiplier,
             delay,
             &with_sound,
