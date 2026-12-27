@@ -292,6 +292,8 @@ fn a_failed_run_shows_the_last_messages_and_keeps_few() -> Result<()> {
     let run = |level: &str| -> Result<String> {
         let run = hooked(dir.path(), hook)?
             .env("RUST_LOG", level)
+            // A backtrace after the error would count, too.
+            .env("RUST_BACKTRACE", "0")
             .args(["-i", "a.mp4", "-o", "out.mp4"])
             .output()?;
         assert!(!run.status.success());
