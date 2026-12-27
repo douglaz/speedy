@@ -12,19 +12,20 @@
 //!   intermittently (e.g. an NVENC session teardown segfault) and leave a
 //!   truncated, moov-less file. Each pass is retried until its output validates
 //!   (the transform's frame count must match the input), rather than trusting a
-//!   single exit code.
+//!   single exit code. An error that FFmpeg reports itself is final.
 //!
 //! Per-segment stabilization (stabilizing each clip independently before
 //! concatenation) lives in [`crate::video_processor`]; it relies on these
 //! primitives so that smoothing never crosses a hard cut between clips.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::color::{filter_listing, listed};
 use crate::ffmpeg_wrapper::{
     Length, PROGRESS, absolutize, count_packets, ensure_not_interrupted, follow, is_mp4_family,
-    map_film, probe, tool,
+    map_film, may_recover, probe, tool,
 };
 use crate::{FFmpegCommand, RateControl};
 
@@ -56,6 +57,21 @@ pub struct EncodeOpts<'a> {
     pub codec: &'a str,
     pub rate: Option<RateControl>,
     pub threads: Option<usize>,
+}
+
+/// Check that the `ffmpeg` on `PATH` has the filters of both passes, which not
+/// every build does.
+pub(crate) fn ensure_vidstab_filters() -> Result<()> {
+    let listing = filter_listing()?;
+    ensure!(
+        ["vidstabdetect", "vidstabtransform"]
+            .iter()
+            .all(|filter| listed(&listing, filter)),
+        "Stabilization needs an ffmpeg built with vid.stab (--enable-libvidstab), and the ffmpeg \
+         on PATH does not have it. With Homebrew, install `ffmpeg-full` and add its `bin` folder \
+         to PATH. Or run without stabilization (--no-stabilize)."
+    );
+    Ok(())
 }
 
 /// The trailing filename of a path (for referencing a `.trf` by name from the
@@ -147,7 +163,13 @@ pub(crate) fn detect_with(
         match ran {
             Ok(()) if wrote => return Ok(()),
             Ok(()) => {}
-            Err(e) => reason = e,
+            Err(e) if may_recover(&e) => reason = e,
+            Err(e) => {
+                return Err(e.context(format!(
+                    "vidstabdetect failed for {path}",
+                    path = input.display()
+                )));
+            }
         }
         log::warn!(
             "vidstabdetect attempt {attempt}/{attempts} failed for {path}; retrying",
@@ -245,16 +267,21 @@ pub(crate) fn transform_with(
         let ran = cmd.execute(progress.clone());
         let got = frame_count(&output_abs);
         ensure_not_interrupted()?;
-        if ran.is_ok() && want.is_some() && got == want {
-            return Ok(());
+        match ran {
+            Ok(()) if want.is_some() && got == want => return Ok(()),
+            Ok(()) => {}
+            Err(e) if may_recover(&e) => reason = e,
+            Err(e) => {
+                return Err(e.context(format!(
+                    "vidstabtransform failed for {path}",
+                    path = input.display()
+                )));
+            }
         }
         log::warn!(
             "vidstabtransform attempt {attempt}/{attempts} for {path}: expected {want:?} frames, got {got:?}; retrying",
             path = input.display()
         );
-        if let Err(e) = ran {
-            reason = e;
-        }
     }
     Err(reason.context(format!(
         "vidstabtransform failed for {path} after {attempts} attempts",

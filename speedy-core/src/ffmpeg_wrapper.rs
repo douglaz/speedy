@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -141,9 +141,40 @@ pub(crate) fn follow(
         let told = |line: &&str| !line.is_empty() && !line.starts_with(' ');
         let lines: Vec<_> = messages.lines().filter(told).collect();
         let last = lines[lines.len().saturating_sub(30)..].join("\n");
-        bail!("FFmpeg failed ({status}). Its last messages:\n{last}");
+        return Err(Failed { status, last }.into());
     }
     Ok(())
+}
+
+/// An FFmpeg that [`follow`] saw end without success.
+#[derive(Debug)]
+struct Failed {
+    status: ExitStatus,
+    last: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Self { status, last } = self;
+        write!(f, "FFmpeg failed ({status}). Its last messages:\n{last}")
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// Whether `error` is a crash of FFmpeg, which another run may not have. What
+/// FFmpeg reports itself, such as an unknown filter, comes again.
+pub(crate) fn may_recover(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Failed>().is_some_and(|failed| {
+        #[cfg(unix)]
+        return std::os::unix::process::ExitStatusExt::signal(&failed.status).is_some();
+        // Windows ends a crashed process with an error of its own (`NTSTATUS`).
+        #[cfg(not(unix))]
+        return failed
+            .status
+            .code()
+            .is_some_and(|code| code as u32 >= 0xC000_0000);
+    })
 }
 
 /// Turn events into calls of `callback`, until there are no more. It gets the

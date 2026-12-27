@@ -567,6 +567,9 @@ impl VideoProcessor {
         if self.color.is_hdr() {
             color::ensure_ocio_filter()?;
         }
+        if self.stabilize {
+            stabilize::ensure_vidstab_filters()?;
+        }
 
         log::info!("Analyzing input video...");
         let probes = self

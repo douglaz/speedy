@@ -226,6 +226,53 @@ fn hooked(dir: &Path, hook: &str) -> Result<Command> {
     Ok(command)
 }
 
+#[cfg(unix)]
+#[test]
+fn missing_vid_stab_is_found_before_any_encode() -> Result<()> {
+    let dir = clips()?;
+    let encodes = dir.path().join("encodes");
+    let hook = format!(
+        "case \"$*\" in *-filters*) echo ' .. scale V->V'; exit;; -y*) echo >>'{encodes}';; esac",
+        encodes = encodes.display()
+    );
+    let run = hooked(dir.path(), &hook)?
+        .args(["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])
+        .output()?;
+    let log = stderr(&run);
+    assert!(!run.status.success(), "{log}");
+    assert!(log.contains("vid.stab"), "{log}");
+    assert!(!encodes.exists(), "{log}");
+    Ok(())
+}
+
+/// Encoders crash now and then; an error that FFmpeg reports comes again.
+#[cfg(unix)]
+#[test]
+fn a_stabilization_pass_is_repeated_only_after_a_crash() -> Result<()> {
+    let dir = clips()?;
+    let log = dir.path().join("attempts");
+    let crash_once = format!(
+        "[ $(wc -l <'{log}') = 1 ] && kill -SEGV $$",
+        log = log.display()
+    );
+    for filter in ["vidstabdetect", "vidstabtransform"] {
+        for (end, attempts) in [("exit 1", 1), (&crash_once, 2)] {
+            std::fs::write(&log, "")?;
+            let hook = format!(
+                "case \"$*\" in *{filter}*) echo >>'{log}'; {end};; esac",
+                log = log.display()
+            );
+            let run = hooked(dir.path(), &hook)?
+                .args(["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])
+                .output()?;
+            let case = format!("{filter}, {end}: {log}", log = stderr(&run));
+            assert_eq!(std::fs::read(&log)?.len(), attempts, "{case}");
+            assert_eq!(run.status.success(), attempts == 2, "{case}");
+        }
+    }
+    Ok(())
+}
+
 fn names(dir: &Path) -> Result<Vec<String>> {
     let mut names = std::fs::read_dir(dir)?
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
