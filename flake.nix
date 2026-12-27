@@ -48,7 +48,8 @@
           };
         in rustPlatformMusl.buildRustPackage {
           pname = "speedy";
-          version = "0.1.0";
+          # Read, not repeated, so that the two can never differ.
+          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
           src = ./.;
           
           cargoLock = {
@@ -107,7 +108,7 @@
           meta = with pkgs.lib; {
             description = "Video processing tool for speed adjustment, LUT application, and color enhancement";
             homepage = "https://github.com/douglaz/speedy";
-            license = licenses.mit;
+            license = licenses.OR [ licenses.mit licenses.asl20 ];
             maintainers = [ ];
           };
         };
