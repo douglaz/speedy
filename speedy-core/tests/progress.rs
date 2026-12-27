@@ -107,6 +107,8 @@ fn a_failed_run_tells_the_reason_and_never_100_percent() -> Result<()> {
     let (result, calls) = run(&command(dir, &["in.mp4"]).video_codec("no_such_encoder"));
     let error = format!("{error:#}", error = result.expect_err("it succeeded"));
     assert!(error.contains("no_such_encoder"), "{error}");
+    // What the file says about its owner stays out of it.
+    assert!(!error.contains("Caf"), "{error}");
     assert!(calls.is_empty(), "{calls:?}");
     Ok(())
 }

@@ -122,8 +122,11 @@ pub(crate) fn follow(
     let messages = String::from_utf8_lossy(&messages);
     log::debug!("Messages of FFmpeg:\n{messages}");
     if !status.success() {
-        // Encoders print up to 20 lines of statistics after the reason.
-        let lines: Vec<_> = messages.trim_end().lines().collect();
+        // Encoders print up to 20 lines of statistics after the reason. What
+        // FFmpeg tells about itself and the files is indented: its build, and
+        // metadata such as the place of a recording, which is not for an error.
+        let told = |line: &&str| !line.is_empty() && !line.starts_with(' ');
+        let lines: Vec<_> = messages.lines().filter(told).collect();
         let last = lines[lines.len().saturating_sub(30)..].join("\n");
         bail!("FFmpeg failed ({status}). Its last messages:\n{last}");
     }
