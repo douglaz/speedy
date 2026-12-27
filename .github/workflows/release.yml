@@ -111,7 +111,7 @@ jobs:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
 
       - name: Build x86_64 (Intel) and ARM64 (Apple silicon)
-        run: cargo build --locked --release --target x86_64-apple-darwin --target aarch64-apple-darwin
+        run: cargo +${{ env.RUST_VERSION }} build --locked --release --target x86_64-apple-darwin --target aarch64-apple-darwin
 
       - name: Upload Intel binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -150,7 +150,7 @@ jobs:
         env:
           # Without this, the program needs the Visual C++ runtime, which not every PC has.
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+        run: cargo +${{ env.RUST_VERSION }} build --locked --release --target x86_64-pc-windows-msvc
 
       - name: Upload binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -198,12 +198,14 @@ jobs:
           retention-days: 30
 
   # Each archive is tested as a user gets it: the very file that is published, on its own system,
-  # with the commands of the release notes.
+  # with the commands of the README.
   test:
     name: Test ${{ matrix.archive }}
     needs: [check, package]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      ARCHIVE: ${{ matrix.archive }}
     strategy:
       fail-fast: false
       matrix:
@@ -268,8 +270,6 @@ jobs:
 
       - name: Take one archive and the checksums, as a user does
         shell: bash
-        env:
-          ARCHIVE: ${{ matrix.archive }}
         run: |
           mkdir download
           cp "release-files/$ARCHIVE" release-files/SHA256SUMS download/
@@ -278,24 +278,24 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: download
         run: |
-          sha256sum --check --ignore-missing SHA256SUMS
-          tar xzf speedy-*.tar.gz
+          grep "$ARCHIVE" SHA256SUMS | sha256sum --check
+          tar xzf "$ARCHIVE"
 
       - name: Check and unpack (macOS)
         if: runner.os == 'macOS'
         working-directory: download
         run: |
-          shasum -a 256 --check --ignore-missing SHA256SUMS
-          tar xzf speedy-*.tar.gz
+          grep "$ARCHIVE" SHA256SUMS | shasum -a 256 --check
+          tar xzf "$ARCHIVE"
 
       - name: Check and unpack (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         working-directory: download
         run: |
-          $same = (Get-FileHash speedy-windows-x86_64.zip).Hash -eq (-split (Select-String windows SHA256SUMS).Line)[0]
+          $same = (Get-FileHash $env:ARCHIVE).Hash -eq (-split (Select-String windows SHA256SUMS).Line)[0]
           if (-not $same) { throw "Wrong checksum" }
-          Expand-Archive speedy-windows-x86_64.zip -DestinationPath .
+          Expand-Archive $env:ARCHIVE -DestinationPath . -Force -ErrorAction Stop
 
       - name: Make a video
         shell: bash

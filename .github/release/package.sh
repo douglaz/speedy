@@ -31,7 +31,7 @@ for name in "${names[@]}"; do
   if [[ $name == speedy-windows-* ]]; then
     # The test machine has Microsoft's C++ runtime, a user's may not.
     libraries=$(objdump -p "$name/speedy.exe" | grep 'DLL Name')
-    if grep -iE 'vcruntime|msvcp|concrt|vcomp' <<< "$libraries"; then
+    if grep -iE 'vcruntime|msvcp|msvcr[0-9]|concrt|vcomp' <<< "$libraries"; then
       echo "speedy.exe needs the Visual C++ runtime" >&2
       exit 1
     fi

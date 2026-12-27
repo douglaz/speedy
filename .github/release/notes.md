@@ -9,11 +9,16 @@ Speedy needs FFmpeg. The [quick start](https://github.com/douglaz/speedy/blob/@T
 says which version, how to install both, and what to do when macOS or Windows
 warns about an unsigned program.
 
-To check your download, get `SHA256SUMS` too and run this in the same folder:
+To check your download, get `SHA256SUMS` too and run the line for your
+system in the same folder:
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS       # Linux
-shasum -a 256 --check --ignore-missing SHA256SUMS   # macOS
+# Linux
+grep speedy-linux-x86_64-static.tar.gz SHA256SUMS | sha256sum --check
+# macOS, Apple silicon
+grep speedy-macos-aarch64.tar.gz SHA256SUMS | shasum -a 256 --check
+# macOS, Intel
+grep speedy-macos-x86_64.tar.gz SHA256SUMS | shasum -a 256 --check
 ```
 
 ```powershell
