@@ -119,8 +119,8 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   silent. There is no audio track if no clip has a usable one, or if encoding
   with sound fails. FFmpeg 8.1 and later fail if most of a track is damaged;
   older versions leave only the damaged part silent.
-- Slowed down sound is in time with the picture to within a frame at 30 fps, but
-  it blurs: the slower, the softer each sound starts and ends.
+- Slowed down sound is in time to within one source frame at 30 fps, which is
+  133 ms at 0.25x. It blurs: the slower, the softer each sound starts and ends.
 - Stabilized output keeps its sound, from the first picture on. If the sound
   cannot be used, or the output format cannot hold it, the video is silent, with
   a warning. There is no option for a silent file, but
