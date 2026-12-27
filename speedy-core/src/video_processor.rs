@@ -672,7 +672,7 @@ impl VideoProcessor {
         let cmd = self
             .plan(&ProbedInputs {
                 infos: probes.iter().map(|clip| clip.info.clone()).collect(),
-                stitch_fps: base_rate(&probes[0]),
+                stitch_fps: stitch_rate(&probes[0]),
                 target_fps: self.resolve_target_fps(&probes[0])?,
                 profile_lut: profile_lut.map(Path::to_path_buf),
             })?
@@ -1127,13 +1127,6 @@ impl VideoProcessor {
             rate: self.effective_rate()?,
             threads: self.threads,
         };
-        // High-quality intermediates so the extra encode generation before the
-        // warp does not visibly degrade the grade.
-        let inter_crf = match enc.rate {
-            Some(RateControl::Crf(crf)) => crf.min(16),
-            _ => 16,
-        };
-        let inter_rate = Some(RateControl::Crf(inter_crf)).filter(|rate| rate.suits(enc.codec));
 
         let tmp = private_temp_dir("speedy-stab-", &std::env::temp_dir())?;
 
@@ -1142,7 +1135,7 @@ impl VideoProcessor {
         let infos: Vec<_> = probes.iter().map(|clip| clip.info.clone()).collect();
         let stitch = (infos.len() > 1).then(|| {
             let size = common_dimensions(&infos, self.auto_rotate);
-            (size, base_rate(&probes[0]))
+            (size, stitch_rate(&probes[0]))
         });
         let mut segments = Vec::with_capacity(infos.len());
         let mut streams = Vec::with_capacity(infos.len());
@@ -1158,7 +1151,7 @@ impl VideoProcessor {
             let graded = tmp.path().join(format!("graded_{i}.mkv"));
             let mut cmd = FFmpegCommand::new(absolutize(clip), &graded)
                 .video_codec(enc.codec)
-                .rate_control(inter_rate)
+                .rate_control(intermediate_rate(&enc))
                 .films(vec![film.clone()])
                 .total_duration(total_length(&infos[i..=i]) / self.speed_multiplier)
                 .video_only()
@@ -1323,9 +1316,31 @@ fn total_length(infos: &[VideoInfo]) -> f64 {
     }
 }
 
-/// The frame rate that stitched clips get: that of the first one.
-fn base_rate(clip: &Probe) -> String {
-    clip.base_rate.clone().unwrap_or_else(|| "0".to_string())
+/// The frame rate that stitched clips get: that of the first one. The base rate
+/// is exact for a constant rate. For a variable one it can be the finest time
+/// step, such as 1000 a second; then the average is the real rate.
+fn stitch_rate(clip: &Probe) -> String {
+    let value = |rate: &Option<String>| rate.as_deref().and_then(rate_value);
+    let variable = matches!(
+        (value(&clip.base_rate), value(&clip.average_rate)),
+        (Some(base), Some(average)) if base > 120.0 && base > 1.5 * average
+    );
+    let base = clip.base_rate.clone().filter(|_| !variable);
+    base.or_else(|| clip.average_rate.clone())
+        .unwrap_or_else(|| "0".to_string())
+}
+
+/// The rate control of the graded clip that is then stabilized: high quality, so
+/// that the extra encode does not visibly degrade the grade. An encoder without
+/// a CRF gets the bitrate that was asked for.
+fn intermediate_rate(enc: &stabilize::EncodeOpts) -> Option<RateControl> {
+    let crf = match enc.rate {
+        Some(RateControl::Crf(crf)) => crf.min(16),
+        _ => 16,
+    };
+    Some(RateControl::Crf(crf))
+        .filter(|rate| rate.suits(enc.codec))
+        .or(enc.rate)
 }
 
 /// The compiled-in LUT `name`, written to a private temp dir (ffmpeg's `lut3d`
@@ -1716,6 +1731,46 @@ mod tests {
             p.resolve_target_fps(&clip()).is_err(),
             "an invalid --output-fps must error"
         );
+    }
+
+    #[test]
+    fn stitch_rate_is_the_real_one() {
+        for (base, average, expected) in [
+            // A variable rate, whose base rate is only its finest time step.
+            (Some("1000/1"), Some("30/1"), "30/1"),
+            // One that a camera can have. Not every format takes any average.
+            (Some("25/1"), Some("250/19"), "25/1"),
+            // A constant rate, whose average is off by the length of the clip.
+            (Some("60000/1001"), Some("59950/1001"), "60000/1001"),
+            (Some("60/1"), None, "60/1"),
+            (None, Some("30/1"), "30/1"),
+        ] {
+            let clip = Probe {
+                base_rate: base.map(str::to_string),
+                average_rate: average.map(str::to_string),
+                ..clip()
+            };
+            assert_eq!(stitch_rate(&clip), expected, "{base:?}, {average:?}");
+        }
+    }
+
+    #[test]
+    fn intermediate_rate_falls_back_to_the_requested_bitrate() {
+        use RateControl::{Bitrate, Crf};
+        for (codec, rate, expected) in [
+            ("mpeg4", Some(Bitrate(20)), Some(Bitrate(20))),
+            ("h264_nvenc", Some(Bitrate(20)), Some(Bitrate(20))),
+            ("libx264", Some(Bitrate(20)), Some(Crf(16))),
+            ("libx264", Some(Crf(23)), Some(Crf(16))),
+            ("prores_ks", None, None),
+        ] {
+            let enc = stabilize::EncodeOpts {
+                codec,
+                rate,
+                threads: None,
+            };
+            assert_eq!(intermediate_rate(&enc), expected, "{codec}, {rate:?}");
+        }
     }
 
     #[test]
