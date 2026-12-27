@@ -100,7 +100,7 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 
 | Area | Options |
 | --- | --- |
-| Speed | `--speed`, `--output-fps` (default: source frame rate) |
+| Speed | `--speed`, and with it `--output-fps` (default: source frame rate) |
 | Source color | `--input-color` or `--profile`: `standard`, `dji-dlog`, `dji-dlog-m`, `s-log`, `c-log`, `v-log`, `f-log` |
 | Output color | `--output-color rec709` or `hlg` |
 | Grading | `--lut`, `--contrast`, `--saturation`, `--dehaze`; HDR only: `--exposure`, `--lut-space` |

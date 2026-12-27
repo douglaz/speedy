@@ -353,10 +353,11 @@ impl RateControl {
         match self {
             // FFmpeg only hands SVT-AV1 a CRF above 0; 0 means its default.
             Self::Crf(0) if codec == "libsvtav1" => false,
-            Self::Crf(_) => matches!(
-                codec,
-                "libx264" | "libx265" | "libvpx-vp9" | "libaom-av1" | "libsvtav1"
-            ),
+            Self::Crf(crf) => match codec {
+                "libx264" | "libx265" => crf <= 51,
+                "libvpx-vp9" | "libaom-av1" | "libsvtav1" => crf <= 63,
+                _ => false,
+            },
             // FFmpeg reads `-b:v 0` as unset. Every ProRes encoder (prores,
             // prores_aw, prores_ks, ...) takes its bit budget from the profile.
             Self::Bitrate(mbps) => mbps != 0 && codec != "copy" && !codec.starts_with("prores"),
@@ -1449,7 +1450,7 @@ pub(crate) fn count_packets(path: &Path) -> Result<u64> {
 pub(crate) fn rate_value(rate: &str) -> Option<f64> {
     let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
     let positive = |s: &str| s.trim().parse::<f64>().ok().filter(|&v| v > 0.0);
-    Some(positive(num)? / positive(den)?)
+    Some(positive(num)? / positive(den)?).filter(|rate| rate.is_normal())
 }
 
 fn seconds(value: &Value) -> Option<f64> {

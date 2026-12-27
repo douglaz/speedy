@@ -564,6 +564,17 @@ fn a_picture_that_cannot_be_checked_is_not_replaced() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_missing_lut_is_named() -> Result<()> {
+    let dir = clips()?;
+    let lut = "missing/grade.cube";
+    let run = speedy(dir.path(), &["-i", "a.mp4", "-o", "out.mp4", "--lut", lut])?;
+    let log = stderr(&run);
+    assert!(!run.status.success(), "{log}");
+    assert!(log.contains(&format!("Cannot use the LUT {lut}")), "{log}");
+    Ok(())
+}
+
 /// In a directory that others may write to, they could swap a file there for a
 /// link before FFmpeg opens it.
 #[cfg(unix)]

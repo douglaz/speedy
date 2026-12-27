@@ -101,8 +101,9 @@ struct Args {
     #[arg(short, long)]
     bitrate: Option<u32>,
 
-    /// Constant output quality (CRF 0-51, lower is better; HDR output defaults
-    /// to 18). Cannot be combined with --bitrate; ProRes takes neither
+    /// Constant output quality (CRF 0-51, or 0-63 for vp9 and av1; lower is
+    /// better; HDR output defaults to 18). Cannot be combined with --bitrate;
+    /// ProRes takes neither
     #[arg(short, long, default_value = "23", conflicts_with = "bitrate")]
     quality: u8,
 
@@ -170,7 +171,7 @@ struct Args {
     #[arg(long)]
     selective_color: Option<String>,
 
-    /// Scale video resolution (e.g., "1920x1080", "1920:-1" for auto height)
+    /// Scale video resolution (e.g., "1920x1080", "1920:-2" for auto height)
     #[arg(long, allow_hyphen_values = true)]
     scale: Option<String>,
 

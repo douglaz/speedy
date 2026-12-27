@@ -321,6 +321,9 @@ impl VideoProcessor {
     /// Check the configuration without touching any file or running ffmpeg.
     ///
     /// The HDR route is deliberately narrow: only operators that are defined in
+            Some(RateControl::Crf(crf)) if RateControl::Crf(1).suits(codec) => {
+                bail!("--quality {crf} is too high for codec {codec}")
+            }
     /// ACES and run on float RGB are allowed, and everything tuned for a
     /// Rec.709 image is refused rather than silently applied to the wrong
     /// signal.
@@ -335,6 +338,16 @@ impl VideoProcessor {
                 "--lut-space only applies to HDR output (--output-color hlg); Rec.709 output applies the LUT as-is"
             );
             if let Some(spec) = &self.selective_color {
+        if let Some(fps) = &self.output_fps {
+            ensure!(
+                self.speed_multiplier != 1.0,
+                "--output-fps only applies when --speed changes the speed"
+            );
+            ensure!(
+                rate_value(fps).is_some(),
+                "Invalid --output-fps {fps:?}; expected a positive number like \"30\" or \"30000/1001\""
+            );
+        }
                 validate_selective_color(spec)?;
             }
             if let Some(spec) = &self.color_balance {
@@ -353,6 +366,21 @@ impl VideoProcessor {
             "HDR output requires DJI D-Log/D-Gamut input (--input-color dji-dlog); {label} input has no HDR route",
             label = self.color.input.label()
         );
+            for (flag, value, min, max) in [
+                ("--contrast", Some(self.contrast), 0.0, 2.0),
+                ("--saturation", Some(self.saturation), 0.0, 2.0),
+                ("--denoise", self.denoise.map(f32::from), 1.0, 10.0),
+                ("--sharpen", self.sharpen, 0.1, 2.0),
+                ("--vibrance", self.vibrance, -2.0, 2.0),
+                ("--hue-shift", self.hue_shift, -180.0, 180.0),
+            ] {
+                if let Some(value) = value {
+                    ensure!(
+                        (min..=max).contains(&value),
+                        "Invalid {flag} {value}; must be between {min} and {max}"
+                    );
+                }
+            }
         ensure!(
             !self.preset_applied,
             "Presets are Rec.709 grades and cannot be used with HDR output"
@@ -421,7 +449,7 @@ impl VideoProcessor {
         if let Some(spec) = &self.scale {
             ensure!(
                 parse_scale(spec).is_some(),
-                "Malformed --scale {spec:?}; expected e.g. \"1920x1080\" or \"1920:-1\""
+                "Malformed --scale {spec:?}; expected e.g. \"1920x1080\" or \"1920:-2\""
             );
         }
         Ok(())
@@ -577,6 +605,10 @@ impl VideoProcessor {
         if self.stabilize {
             stabilize::ensure_vidstab_filters()?;
         }
+        if let Some(lut) = &self.lut_file {
+            std::fs::metadata(lut)
+                .with_context(|| format!("Cannot use the LUT {lut}", lut = lut.display()))?;
+        }
 
         log::info!("Analyzing input video...");
         let probes = self
@@ -694,7 +726,7 @@ impl VideoProcessor {
             .plan(&ProbedInputs {
                 infos: probes.iter().map(|clip| clip.info.clone()).collect(),
                 stitch_fps: stitch_rate(&probes[0]),
-                target_fps: self.resolve_target_fps(&probes[0])?,
+                target_fps: self.target_fps(&probes[0]),
                 profile_lut: profile_lut.map(Path::to_path_buf),
             })?
             .films(probes.iter().map(|clip| clip.film.clone()).collect())
@@ -997,28 +1029,16 @@ impl VideoProcessor {
         Ok(cmd.custom_args(color::hlg_output_args()))
     }
 
-    /// Resolve the decimation target frame rate for a speed change. `None` when
-    /// the speed is unchanged or the source fps cannot be determined. Errors on
-    /// an explicit but invalid `--output-fps`.
-    fn resolve_target_fps(&self, clip: &Probe) -> Result<Option<String>> {
+    /// The frame rate a speed change is resampled to, if any: the given one, else
+    /// the average rate of the first clip. That is the real one of a recording
+    /// with a variable frame rate. The base rate can be far higher there, which
+    /// would keep too many frames after a speed-up.
+    fn target_fps(&self, clip: &Probe) -> Option<String> {
         if self.speed_multiplier == 1.0 {
             return Ok(None);
         }
-        let target = match &self.output_fps {
-            Some(fps) => {
-                if rate_value(fps).is_none() {
-                    anyhow::bail!(
-                        "Invalid --output-fps {fps:?}; expected a positive number like \"30\" or \"30000/1001\""
-                    );
-                }
-                Some(fps.clone())
-            }
-            // The average rate is the real one of a recording with a variable
-            // frame rate. The base rate can be far higher there, which would
-            // keep too many frames after a speed-up.
-            None => clip.average_rate.clone().or(clip.base_rate.clone()),
-        };
-        Ok(target)
+        let real = || clip.average_rate.clone().or(clip.base_rate.clone());
+        self.output_fps.clone().or_else(real)
     }
 
     /// Apply the colour/speed/geometry grade — everything except stitch
@@ -1138,7 +1158,7 @@ impl VideoProcessor {
         if let Some(smoothing) = self.stabilize_smoothing {
             params.smoothing = smoothing;
         }
-        let target_fps = self.resolve_target_fps(&probes[0])?;
+        let target_fps = self.target_fps(&probes[0]);
         // Final-encode settings, mirrored so --quality/--bitrate/--threads
         // are honored.
         let enc = stabilize::EncodeOpts {
@@ -1727,22 +1747,52 @@ mod tests {
     }
 
     #[test]
-    fn resolve_target_fps_is_none_when_speed_unchanged() -> Result<()> {
+    fn target_fps_is_none_when_speed_unchanged() {
         // Default speed is 1.0, so there is no decimation target.
         let p = VideoProcessor::new("in.mp4", "out.mp4");
-        assert_eq!(p.resolve_target_fps(&clip())?, None);
-        Ok(())
+        assert_eq!(p.target_fps(&clip()), None);
     }
 
     #[test]
-    fn resolve_target_fps_rejects_invalid_override() {
-        let p = VideoProcessor::new("in.mp4", "out.mp4")
-            .speed(10.0)
-            .output_fps("0");
-        assert!(
-            p.resolve_target_fps(&clip()).is_err(),
-            "an invalid --output-fps must error"
-        );
+    fn values_without_effect_or_out_of_range_are_refused() {
+        type Set = fn(VideoProcessor) -> VideoProcessor;
+        let cases: [(&str, Set, Set); 9] = [
+            (
+                "--output-fps",
+                |p| p.speed(2.0).output_fps("30000/1001"),
+                |p| p.output_fps("30"),
+            ),
+            (
+                "--output-fps",
+                |p| p.speed(2.0).output_fps("30"),
+                |p| p.speed(2.0).output_fps("inf"),
+            ),
+            (
+                "--output-fps",
+                |p| p.speed(2.0).output_fps("30"),
+                |p| p.speed(2.0).output_fps("1/inf"),
+            ),
+            ("--contrast", |p| p.contrast(2.0), |p| p.contrast(f32::NAN)),
+            ("--denoise", |p| p.denoise(10), |p| p.denoise(0)),
+            ("--sharpen", |p| p.sharpen(0.1), |p| p.sharpen(2.1)),
+            (
+                "--hue-shift",
+                |p| p.hue_shift(-180.0),
+                |p| p.hue_shift(181.0),
+            ),
+            ("--quality", |p| p.quality(51), |p| p.quality(52)),
+            (
+                "--quality",
+                |p| p.codec("vp9").quality(63),
+                |p| p.codec("vp9").quality(64),
+            ),
+        ];
+        for (flag, good, bad) in cases {
+            let check = |set: Set| set(VideoProcessor::new("in.mp4", "out.mp4")).validate();
+            assert!(check(good).is_ok(), "{flag}: {:?}", check(good));
+            let error = check(bad).expect_err(flag).to_string();
+            assert!(error.contains(flag), "{flag}: {error}");
+        }
     }
 
     #[test]
