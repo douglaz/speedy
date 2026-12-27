@@ -114,8 +114,8 @@ struct Args {
     #[arg(short, long)]
     threads: Option<usize>,
 
-    /// Enable two-pass video stabilization. Each stitched clip is stabilized
-    /// separately. Stabilized output is video-only.
+    /// Enable two-pass video stabilization, which keeps the sound. Stitched
+    /// clips are stabilized separately.
     #[arg(long)]
     stabilize: bool,
 

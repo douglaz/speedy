@@ -89,9 +89,11 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   silent. There is no audio track if no clip has a usable one, or if encoding
   with sound fails. FFmpeg 8.1 and later fail if most of a track is damaged;
   older versions leave only the damaged part silent.
-- Below half speed, the sound is early: about 0.1 s at quarter speed, and more at
-  slower speeds.
-- Stabilized output is video-only.
+- At half speed and slower, the sound is early, often by a tenth of a second or
+  more: the slower, the more.
+- Stabilized output keeps its sound, from the first picture on. If the sound
+  cannot be used, or the output format cannot hold it, the video is silent, with
+  a warning.
 - The output has to be a regular file: links, devices and playlists (`.m3u8`,
   `.mpd`) are refused. The video is first written inside a private
   `.speedy-tmp-*` directory next to it. A killed run leaves that behind, and you
@@ -116,6 +118,10 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 
 Flags you pass override the preset. Presets always produce Rec.709.
 `speedy --list-presets` describes each one.
+
+`mavic4pro-dlog`, `dji` and `gopro` stabilize, and their output has the
+recorded sound, such as wind or voices. Speedy has no option for a silent file;
+`ffmpeg -i out.mp4 -c copy -an silent.mp4` makes one.
 
 ### Log footage and LUTs
 

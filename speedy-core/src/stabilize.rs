@@ -98,7 +98,9 @@ pub fn frame_count(path: &Path) -> Option<u64> {
             .arg(path),
     )
     .ok()?;
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    // Before 9.1 ffprobe prints a stream of MPEG-TS twice.
+    let counts = String::from_utf8_lossy(&output.stdout);
+    counts.lines().next()?.trim().parse().ok()
 }
 
 /// Pass 1: detect camera motion into a transforms file (`.trf`).

@@ -121,19 +121,116 @@ impl RateControl {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StitchAudio {
-    /// Audio start relative to the picture. A missing track is silent.
-    pub offset: Option<f64>,
-    /// Length of the normalized picture at the stitch frame rate, in seconds.
-    pub duration: f64,
-}
-
 /// Make samples follow their timestamps, from zero on. By default a hole has to
 /// reach 100 ms before it is filled.
 const SYNC_AUDIO: &str = "aresample=async=1:min_hard_comp=0.03:first_pts=0";
 /// The format that stitched clips share.
 const STITCH_AUDIO: &str = "aresample=48000,aformat=channel_layouts=stereo";
+
+#[derive(Debug, Clone)]
+pub(crate) struct StitchAudio {
+    /// Audio start relative to the picture. A missing track is silent.
+    pub offset: Option<f64>,
+    /// Length of the picture this clip gives the stitch, in seconds, before a
+    /// speed change.
+    pub duration: f64,
+}
+
+impl StitchAudio {
+    /// The sound of input `input` from the start of its picture on, with silence
+    /// up to the end of the picture. `format` are filters to convert it with.
+    fn padded(&self, input: usize, format: &str) -> Option<String> {
+        let (offset, duration) = (self.offset?, self.duration);
+        // If no sample is left, `apad` puts out silence without timestamps,
+        // which concat refuses. So count the samples.
+        Some(format!(
+            "[{input}:a]asetpts=PTS-STARTPTS+({offset})/TB,{SYNC_AUDIO},\
+             {format}apad=whole_dur={duration},asetpts=N/SR/TB"
+        ))
+    }
+
+    /// The sound of input `input` in the format that stitched clips share, or
+    /// silence, just as long as the picture.
+    fn stitched(&self, input: usize) -> String {
+        let source = self
+            .padded(input, &format!("{STITCH_AUDIO},"))
+            .unwrap_or_else(|| "anullsrc=r=48000:cl=stereo".to_string());
+        // Concat uses the longest stream to decide the next cut.
+        format!(
+            "{source},atrim=duration={duration}",
+            duration = self.duration
+        )
+    }
+}
+
+/// Filters that change the speed of sound but not its pitch. One `atempo` covers
+/// 0.5-2.0; they are chained for anything beyond.
+fn atempo_filters(multiplier: f64) -> Vec<String> {
+    let mut filters = Vec::new();
+    let mut rest = multiplier;
+    while rest > 2.0 {
+        filters.push("atempo=2.0".to_string());
+        rest /= 2.0;
+    }
+    while rest < 0.5 {
+        filters.push("atempo=0.5".to_string());
+        rest *= 2.0;
+    }
+    filters.push(format!("atempo={rest}"));
+    filters
+}
+
+/// Write the finished `picture` to `output` unchanged, together with the sound
+/// of the clips it was made from, `speed` times as fast and `delay` seconds
+/// late. The sound of a single clip keeps its format, and may go on after the
+/// picture.
+pub(crate) fn add_sound(
+    picture: &Path,
+    clips: &[(&Path, StitchAudio)],
+    speed: f64,
+    delay: f64,
+    output: &Path,
+) -> Result<()> {
+    let mut graph = String::new();
+    let mut sound = if let [(_, clip)] = clips {
+        clip.padded(1, "").context("The clip has no sound")?
+    } else {
+        let mut parts = String::new();
+        // Input 0 is the picture.
+        for (input, (_, clip)) in (1..).zip(clips) {
+            graph.push_str(&format!("{part}[a{input}];", part = clip.stitched(input)));
+            parts.push_str(&format!("[a{input}]"));
+        }
+        format!("{parts}concat=n={count}:v=0:a=1", count = clips.len())
+    };
+    if speed != 1.0 {
+        for filter in atempo_filters(speed) {
+            sound.push_str(&format!(",{filter}"));
+        }
+    }
+    graph.push_str(&format!("{sound},asetpts=PTS+{delay}/TB[a]"));
+
+    let mut command = tool("ffmpeg");
+    command.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]);
+    command.arg(absolutize(picture));
+    for (clip, _) in clips {
+        command.arg("-i").arg(absolutize(clip));
+    }
+    command.args(["-filter_complex", &graph, "-map", "0:v:0", "-map", "[a]"]);
+    // Without a word on chapters, those of the clips would be used.
+    command.args(["-c:v", "copy", "-map_chapters", "0"]);
+    if is_mp4_family(output) {
+        command.args(["-movflags", "+faststart"]);
+    }
+    // Audio encoders start a little before zero. In these formats FFmpeg would
+    // move the picture to make up for that.
+    if has_extension(output, &["mkv", "webm", "avi", "wmv", "asf"]) {
+        command.args(["-avoid_negative_ts", "disabled"]);
+    }
+    let status = run(command.arg(absolutize(output)))?;
+    ensure!(status.success(), "FFmpeg failed: {status}");
+    Ok(())
+}
 
 /// FFmpeg command builder with fluent interface
 #[derive(Debug, Clone)]
@@ -235,6 +332,16 @@ impl FFmpegCommand {
     pub fn total_duration(mut self, seconds: f64) -> Self {
         self.total_duration = Some(seconds);
         self
+    }
+
+    /// The options with which a probe gets the picture that this command takes
+    /// from a single input: a filter gets the first, else FFmpeg chooses.
+    pub(crate) fn picture_stream(&self) -> &'static [&'static str] {
+        if self.video_filters.is_empty() {
+            &["-an", "-sn", "-dn"]
+        } else {
+            FIRST_PICTURE
+        }
     }
 
     /// Drop audio entirely: do not build audio filters, and map only video.
@@ -381,17 +488,7 @@ impl FFmpegCommand {
 
             // Audio speed adjustment (with pitch correction) - only if audio exists
             if has_audio {
-                // One atempo covers 0.5-2.0; chain them for anything beyond.
-                let mut rest = multiplier;
-                while rest > 2.0 {
-                    self.audio_filters.push("atempo=2.0".to_string());
-                    rest /= 2.0;
-                }
-                while rest < 0.5 {
-                    self.audio_filters.push("atempo=0.5".to_string());
-                    rest *= 2.0;
-                }
-                self.audio_filters.push(format!("atempo={rest}"));
+                self.audio_filters.extend(atempo_filters(multiplier));
             }
         }
         self
@@ -670,18 +767,7 @@ impl FFmpegCommand {
                      pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{timing}[v{i}];"
                 ));
                 if let Some(clip) = audio.get(i) {
-                    let duration = clip.duration;
-                    // If no sample is left, `apad` puts out silence without
-                    // timestamps, which concat refuses. So count the samples.
-                    let source = match clip.offset {
-                        Some(offset) => format!(
-                            "[{i}:a]asetpts=PTS-STARTPTS+({offset})/TB,{SYNC_AUDIO},\
-                             {STITCH_AUDIO},apad=whole_dur={duration},asetpts=N/SR/TB"
-                        ),
-                        None => "anullsrc=r=48000:cl=stereo".to_string(),
-                    };
-                    // Concat uses the longest stream to decide the next cut.
-                    graph.push_str(&format!("{source},atrim=duration={duration}[a{i}];"));
+                    graph.push_str(&format!("{sound}[a{i}];", sound = clip.stitched(i)));
                 }
             }
             for i in 0..n {
@@ -935,13 +1021,15 @@ impl FFmpegCommand {
 /// (`use_metadata_tags`, `+faststart`) applies. Other containers (MKV, WebM)
 /// reject those flags.
 pub fn is_mp4_family(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("mp4" | "mov" | "m4v")
-    )
+    has_extension(path, &["mp4", "mov", "m4v"])
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|extension| {
+        extensions
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
 }
 
 /// Check if FFmpeg is available and return version info
@@ -1090,11 +1178,14 @@ fn stream_duration(stream: &serde_json::Value) -> Option<f64> {
     seconds(&stream["duration"]).filter(|&d| d > 0.0)
 }
 
+pub(crate) const FIRST_PICTURE: &[&str] = &["-map", "0:v:0"];
+
 /// The timestamp of the first picture that can be decoded. The start time of the
-/// stream does not tell: a recording can begin between two keyframes.
-pub(crate) fn first_picture(path: &Path) -> Result<f64> {
-    let options = "-map 0:v:0 -frames:v 1 -enc_time_base:v 1:90000";
-    first_timestamp(path, &options.split(' ').collect::<Vec<_>>())
+/// stream does not tell: a recording can begin between two keyframes. `stream`
+/// are the options that choose the stream.
+pub(crate) fn first_picture(path: &Path, stream: &[&str]) -> Result<f64> {
+    let first = ["-frames:v", "1", "-enc_time_base:v", "1:90000"];
+    first_timestamp(path, &[stream, &first].concat())
 }
 
 /// The timestamp of the first sound. Fails if the first part of the track cannot

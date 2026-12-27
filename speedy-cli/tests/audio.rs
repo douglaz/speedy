@@ -7,7 +7,12 @@ const FPS: usize = 60;
 const RATE: usize = 48_000;
 
 fn output(dir: &Path, program: &str, args: &[&str]) -> Result<Vec<u8>> {
-    let run = Command::new(program).current_dir(dir).args(args).output()?;
+    let run = Command::new(program)
+        .current_dir(dir)
+        // On a busy machine the threads of vid.stab mostly wait for each other.
+        .env("OMP_NUM_THREADS", "1")
+        .args(args)
+        .output()?;
     ensure!(
         run.status.success(),
         "{program} {args:?}: {stderr}",
@@ -72,6 +77,7 @@ fn flashes(dir: &Path, name: &str) -> Result<Vec<f64>> {
         &[
             "-v",
             "error",
+            "-copyts",
             "-i",
             name,
             "-an",
@@ -95,6 +101,7 @@ fn samples(dir: &Path, name: &str) -> Result<Vec<i16>> {
         &[
             "-v",
             "error",
+            "-copyts",
             "-i",
             name,
             "-vn",
@@ -144,23 +151,14 @@ fn assert_sync(picture: &[f64], sound: &[i16], expected: usize) {
     }
 }
 
+/// Its sound starts with the tone, 0.8 s after the picture.
+const LATE: &str = "-itsoffset 1.05 -f lavfi -i sine=f=600:d=0.5";
+
 #[test]
 fn single_clip_retimes_late_audio_with_its_picture() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
-    clip(
-        dir,
-        "late.mov",
-        0.8,
-        &[
-            "-itsoffset",
-            "1.05",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=600:d=0.5",
-        ],
-    )?;
+    clip(dir, "late.mov", 0.8, &words(LATE))?;
     let source = speedy_core::get_video_info(dir.join("late.mov"))?;
     assert_eq!(
         (
@@ -172,6 +170,48 @@ fn single_clip_retimes_late_audio_with_its_picture() -> Result<()> {
         (Some(0.25), Some(2.0), Some(1.05), Some(0.5))
     );
     encode(dir, &["late.mov"], &["--speed", "2"])?;
+    assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    Ok(())
+}
+
+fn assert_stabilized_sync(audio: &str, routes: &[&str]) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "in.mov", 0.8, &words(audio))?;
+    for route in routes {
+        encode(dir, &["in.mov"], &words(route))?;
+        assert_eq!(audio_tracks(dir, "out.mp4")?, "44100,1", "{route}");
+        assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn stabilized_clip_keeps_late_sound_in_sync() -> Result<()> {
+    assert_stabilized_sync(LATE, &["--stabilize", "--stabilize --speed 2"])
+}
+
+/// Its sound starts 0.25 s before the picture, but the tone comes with the flash.
+#[test]
+fn stabilized_clip_keeps_early_sound_in_sync() -> Result<()> {
+    let early = "-f lavfi -i sine=f=600:d=0.5,adelay=1050";
+    // The preset stabilizes by default.
+    let routes = ["--stabilize --speed 2", "--preset gopro"];
+    assert_stabilized_sync(early, &routes)
+}
+
+/// Without a filter FFmpeg takes the default picture, which is not the first here
+/// and starts later.
+#[test]
+fn stabilized_clip_follows_the_picture_that_ffmpeg_takes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "in.mov", 0.8, &words(LATE))?;
+    ffmpeg(
+        dir,
+        "-v error -copyts -i in.mov -f lavfi -i color=black:s=48x32:r=60:d=2 -map 1:v -map 0 -c copy -c:v:0 libx264 -disposition:v:0 0 -disposition:v:1 default two.mov",
+    )?;
+    encode(dir, &["two.mov"], &["--stabilize"])?;
     assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
     Ok(())
 }
@@ -224,7 +264,10 @@ fn audio_tracks(dir: &Path, name: &str) -> Result<String> {
             name,
         ],
     )?;
-    Ok(String::from_utf8(track)?.trim().to_string())
+    // Before 9.1 ffprobe prints the streams of MPEG-TS twice, with a gap between.
+    let tracks = String::from_utf8(track)?;
+    let once = tracks.split("\n\n").next().unwrap_or_default();
+    Ok(once.trim().to_string())
 }
 
 fn assert_quiet(sound: &[i16], from: f64, to: f64) {
@@ -250,6 +293,15 @@ fn assert_pitch(sound: &[i16], flash: f64, hz: f64) {
 
 #[test]
 fn stitch_keeps_each_offset_and_sizes_sound_to_the_picture() -> Result<()> {
+    assert_stitch(&[])
+}
+
+#[test]
+fn stabilized_stitch_keeps_each_offset_and_sizes_sound_to_the_picture() -> Result<()> {
+    assert_stitch(&["--stabilize"])
+}
+
+fn assert_stitch(route: &[&str]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
     clip(
@@ -295,7 +347,7 @@ fn stitch_keeps_each_offset_and_sizes_sound_to_the_picture() -> Result<()> {
         encode(
             dir,
             &["long.mkv", "silent.mov", "short.mov"],
-            &["--speed", speed],
+            &[route, &["--speed", speed]].concat(),
         )?;
         assert_eq!(audio_tracks(dir, "out.mp4")?, "48000,2");
         let picture = flashes(dir, "out.mp4")?;
@@ -320,6 +372,69 @@ fn stitch_keeps_each_offset_and_sizes_sound_to_the_picture() -> Result<()> {
         // Up to the end of the picture.
         assert_pitch(&sound, 1.62 / factor, 600.0);
         assert_pitch(&sound, picture[1], 900.0);
+    }
+    Ok(())
+}
+
+/// Half a frame is left over of each clip, which rounding adds to its picture.
+#[test]
+fn stabilized_stitch_of_many_uneven_clips_does_not_drift() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    for frames in [5, 9] {
+        ffmpeg(
+            dir,
+            &format!(
+                "-v error -f lavfi -i color=black:s=96x64:r=30 -frames:v {frames} -c:v libx264 {frames}.mov"
+            ),
+        )?;
+    }
+    let tone = "-itsoffset 0.25 -f lavfi -i sine=f=600:d=0.5,adelay=800";
+    clip(dir, "last.mov", 0.8, &words(tone))?;
+    let mut inputs = ["5.mov", "9.mov"].repeat(6);
+    inputs.push("last.mov");
+    encode(dir, &inputs, &["--stabilize", "--speed", "2"])?;
+    assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    Ok(())
+}
+
+/// The packets and their time stamps are the same, so the frames are too.
+#[test]
+fn sound_leaves_the_stabilized_picture_as_it_is() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let tone = "-itsoffset 0.25 -f lavfi -i sine=f=600:r=48000:d=0.5,adelay=800";
+    clip(dir, "sound.mov", 0.8, &words(tone))?;
+    ffmpeg(dir, "-v error -i sound.mov -an -c copy silent.mov")?;
+    for (extension, codec) in [
+        ("mp4", "h264"),
+        ("mkv", "h264"),
+        // It ends the picture with the sound.
+        ("mxf", "prores"),
+        // Before 9.1 ffprobe prints its frame count twice.
+        ("ts", "h264"),
+        // Its picture starts late, which it does not say.
+        ("wmv", "h264"),
+    ] {
+        let mut packets = Vec::new();
+        for (input, tracks) in [("sound.mov", "48000,1"), ("silent.mov", "")] {
+            let out = format!("{input}.{extension}");
+            let args = format!("-i {input} -o {out} --stabilize --threads 1 --codec {codec}");
+            output(dir, env!("CARGO_BIN_EXE_speedy"), &words(&args))?;
+            assert_eq!(audio_tracks(dir, &out)?, tracks, "{out}");
+            let list = format!("-v error -copyts -i {out} -an -c copy -f framemd5 -");
+            packets.push(String::from_utf8(ffmpeg(dir, &list)?)?);
+        }
+        let out = format!("sound.mov.{extension}");
+        let (flash, sound) = (flashes(dir, &out)?, samples(dir, &out)?);
+        assert_sync(&flash, &sound, 1);
+        // B-frames can delay the picture by two frames, which is more than this.
+        assert_quiet(&sound, 0.0, flash[0] - 0.02);
+        assert_eq!(packets[0], packets[1], "{extension}");
+        assert_eq!(
+            packets[0].lines().filter(|l| !l.starts_with('#')).count(),
+            2 * FPS
+        );
     }
     Ok(())
 }
@@ -393,8 +508,12 @@ fn stitch_retimes_sound_even_when_the_first_clip_is_silent() -> Result<()> {
     Ok(())
 }
 
+fn words(line: &str) -> Vec<&str> {
+    line.split(' ').collect()
+}
+
 fn ffmpeg(dir: &Path, args: &str) -> Result<Vec<u8>> {
-    output(dir, "ffmpeg", &args.split(' ').collect::<Vec<_>>())
+    output(dir, "ffmpeg", &words(args))
 }
 
 fn patch(dir: &Path, name: &str, from: &[u8], to: &[u8]) -> Result<()> {
@@ -404,13 +523,11 @@ fn patch(dir: &Path, name: &str, from: &[u8], to: &[u8]) -> Result<()> {
     Ok(std::fs::write(dir.join(name), bytes)?)
 }
 
-/// None of these may stop a stitch: it worked while stitches were silent.
-#[test]
-fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let dir = dir.path();
+/// Clips with sound that FFmpeg cannot use, and `good.mov`. Returns whether it
+/// fails on `broken.mkv`: since 8.1 it does if most of a track is broken.
+fn unusable(dir: &Path) -> Result<bool> {
     let tone = "-itsoffset 0.25 -f lavfi -i sine=f=600:d=0.5,adelay=800";
-    clip(dir, "good.mov", 0.8, &tone.split(' ').collect::<Vec<_>>())?;
+    clip(dir, "good.mov", 0.8, &words(tone))?;
     for args in [
         "-c copy -bsf:a noise=drop=1 empty.mkv",
         "-c:v copy -c:a flac unknown.mkv",
@@ -422,8 +539,44 @@ fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
         ffmpeg(dir, &format!("-v error -i good.mov {args}"))?;
     }
     patch(dir, "unknown.mkv", b"A_FLAC", b"A_NONE")?;
-    // Since 8.1 FFmpeg fails if most of a track is broken. Older versions go on.
-    let fails = ffmpeg(dir, "-v quiet -i broken.mkv -map 0:a -f null -").is_err();
+    Ok(ffmpeg(dir, "-v quiet -i broken.mkv -map 0:a -f null -").is_err())
+}
+
+/// None of these may stop a run, nor make it encode the picture again.
+#[test]
+fn stabilizing_goes_on_without_sound_it_cannot_use() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let broken_tracks = if unusable(dir)? { "" } else { "44100,1" };
+    for (input, out, tracks) in [
+        ("empty.mkv", "out.mp4", ""),
+        ("broken.mkv", "out.mp4", broken_tracks),
+        // A format without sound.
+        ("good.mov", "out.h264", ""),
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_speedy"))
+            .current_dir(dir)
+            .env("RUST_LOG", "info")
+            .args(["-i", input, "-o", out, "--stabilize"])
+            .output()?;
+        let log = String::from_utf8_lossy(&run.stderr);
+        ensure!(run.status.success(), "{input} to {out}: {log}");
+        let warnings = usize::from(tracks.is_empty());
+        assert_eq!(log.matches("WARN").count(), warnings, "{input}: {log}");
+        // One for the intermediate, one for the output.
+        assert_eq!(log.matches("Executing FFmpeg").count(), 2, "{log}");
+        assert_eq!(audio_tracks(dir, out)?, tracks, "{input} to {out}");
+        assert_eq!(flashes(dir, out)?.len(), 1, "{input} to {out}");
+    }
+    Ok(())
+}
+
+/// None of these may stop a stitch: it worked while stitches were silent.
+#[test]
+fn stitch_goes_on_without_sound_it_cannot_use() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let fails = unusable(dir)?;
     let broken_tracks = if fails { "" } else { "48000,2" };
 
     for (first, out, tracks) in [
@@ -477,8 +630,13 @@ fn sound_stays_in_sync_when_the_first_pictures_are_unusable() -> Result<()> {
             &format!("-v error -copyts -i all.ts -c copy -bsf:v noise=drop='lt(n,5)' {rest}"),
         )?;
     }
-    for (inputs, speed) in [(&["cut.ts"][..], "2"), (&["cut.ts", "cut.ts"], "1")] {
-        encode(dir, inputs, &["--speed", speed])?;
+    for (inputs, args) in [
+        (&["cut.ts"][..], "--speed 2"),
+        (&["cut.ts", "cut.ts"], "--speed 1"),
+        (&["cut.ts"], "--stabilize"),
+        (&["cut.ts", "cut.ts"], "--stabilize --speed 2"),
+    ] {
+        encode(dir, inputs, &words(args))?;
         let picture = flashes(dir, "out.mp4")?;
         assert_sync(&picture, &samples(dir, "out.mp4")?, inputs.len());
     }
