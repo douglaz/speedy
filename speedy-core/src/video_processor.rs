@@ -884,7 +884,7 @@ impl VideoProcessor {
                 length = clips.iter().map(|clip| clip.duration).sum();
                 cmd = cmd.concat_audio(clips);
             }
-        } else if info.has_audio && self.speed_multiplier != 1.0 && info.audio_offset() != 0.0 {
+        } else if info.has_audio && self.speed_multiplier != 1.0 {
             cmd = cmd.pad_audio_start();
         }
 

@@ -237,6 +237,60 @@ fn slow_sound_starts_with_its_picture() -> Result<()> {
     Ok(())
 }
 
+/// A phone in the dark takes fewer pictures, each of which is shown for longer.
+/// Here that starts before the flash.
+#[test]
+fn stabilized_clip_keeps_a_changing_frame_rate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "even.mov", 0.8, &words(LATE))?;
+    ffmpeg(
+        dir,
+        "-v error -copyts -i even.mov -map 0 -vf select=lt(t\\,0.7)+not(mod(n\\,3)) -fps_mode passthrough -c:v libx264 -c:a copy in.mov",
+    )?;
+    let frames = |name| -> Result<usize> {
+        let list = format!("-v error -i {name} -an -c copy -f framemd5 -");
+        let list = String::from_utf8(ffmpeg(dir, &list)?)?;
+        Ok(list.lines().filter(|line| !line.starts_with('#')).count())
+    };
+    assert!(frames("in.mov")? < 2 * FPS * 3 / 4);
+    encode(dir, &["in.mov"], &["--stabilize"])?;
+    assert_eq!(frames("out.mp4")?, frames("in.mov")?);
+    assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    Ok(())
+}
+
+/// Sound and picture start together here, but 0.5 s later than another sound.
+#[test]
+fn single_clip_retimes_a_start_after_another_track() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let tone = "-itsoffset 0.25 -f lavfi -i sine=f=600:d=0.5,adelay=800:all=1";
+    clip(dir, "in.mov", 0.8, &words(tone))?;
+    ffmpeg(
+        dir,
+        "-v error -itsoffset 0.5 -i in.mov -f lavfi -i anullsrc=r=48000:cl=mono:d=2 -map 0:a -map 1:a -map 0:v -c copy -c:a:1 pcm_s16le two.mov",
+    )?;
+    for speed in ["2", "0.5"] {
+        encode(dir, &["two.mov"], &["--speed", speed])?;
+        assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn single_clip_retimes_sound_after_a_gap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    ffmpeg(
+        dir,
+        "-v error -f lavfi -i color=black:s=96x64:r=60:d=2,drawbox=c=white:t=fill:enable=between(t\\,0.8\\,1) -f lavfi -i aevalsrc=sin(3770*t)*between(t\\,0.8\\,1.3):s=48000:d=2,aselect=not(between(t\\,0.2\\,0.6)) -c:v libx264 -c:a aac in.mp4",
+    )?;
+    encode(dir, &["in.mp4"], &["--speed", "2"])?;
+    assert_sync(&flashes(dir, "out.mp4")?, &samples(dir, "out.mp4")?, 1);
+    Ok(())
+}
+
 /// Without a filter FFmpeg takes the default picture, which is not the first here
 /// and starts later.
 #[test]
