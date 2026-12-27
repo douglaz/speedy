@@ -20,3 +20,5 @@ shasum -a 256 --check --ignore-missing SHA256SUMS   # macOS
 # Windows: prints True
 (Get-FileHash speedy-windows-x86_64.zip).Hash -eq (-split (Select-String windows SHA256SUMS).Line)[0]
 ```
+
+These files were built from commit @COMMIT@.

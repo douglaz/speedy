@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Print the licences of what the released programs contain besides speedy itself: the Rust
-# libraries, Rust's standard library, and musl. Each library has to offer the MIT licence, and is
-# used under it. Any other one stops the release until somebody has read it and changed this file.
+# libraries, Rust's standard library, LLVM's libunwind and musl. Each Rust library has to offer the
+# MIT licence, and is used under it. Any other one stops the release until somebody has read it and changed this file.
 # Run by `nix build .#third-party-licenses`.
 # Usage: third-party-licenses.sh CRATES RUST MUSL
 #   CRATES   folder with the source of each library in Cargo.lock, as NAME-VERSION
@@ -51,7 +51,8 @@ libraries() {
   done <<< "$list"
 }
 
-echo "The speedy programs contain the software below."
+version=$(rustc --version | cut -d " " -f 2)
+echo "The speedy programs are built with Rust $version and contain the software below."
 libraries "$crates" --package speedy-cli
 
 library=$rust/lib/rustlib/src/rust/library
@@ -61,6 +62,9 @@ sed -n '/id="in-tree-files"/,/id="out-of-tree-dependencies"/p' "$rust/share/doc/
 cat "$rust/share/doc/rust/licenses/Unicode-3.0.txt" "$library/compiler-builtins/LICENSE.txt"   # and MIT
 export RUSTC_BOOTSTRAP=1   # the standard library uses unfinished features of Cargo
 libraries "$library/vendor" --manifest-path "$library/std/Cargo.toml" --features backtrace,panic-unwind
+
+heading "LLVM libunwind (in the Linux program)"
+cat "$rust/lib/rustlib/src/rust/src/llvm-project/libunwind/LICENSE.TXT"
 
 heading "musl (in the Linux program)"
 tar -xzOf "$musl" --wildcards '*/COPYRIGHT'
