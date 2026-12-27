@@ -16,9 +16,6 @@ use crate::{
     WorkingColor, check_ffmpeg, get_video_info,
 };
 
-// Type alias for color balance values (shadows RGB, midtones RGB, highlights RGB)
-type ColorBalanceValues = (f32, f32, f32, f32, f32, f32, f32, f32, f32);
-
 /// x265 CRF used for HDR output when no quality is set: the result is an
 /// upload master that the hosting platform re-encodes.
 const HDR_DEFAULT_QUALITY: u8 = 18;
@@ -107,10 +104,7 @@ pub struct VideoProcessor {
     vibrance: Option<f32>,
     curves: Option<String>,
     hue_shift: Option<f32>,
-    color_balance: Option<ColorBalanceValues>,
-    /// Set whenever a colour balance was asked for, even if its value did not
-    /// parse: HDR output refuses the option itself, not just a valid value.
-    color_balance_requested: bool,
+    color_balance: Option<String>,
     selective_color: Option<String>,
     /// Target output frame rate used when the speed is changed. `None` defaults
     /// to the source frame rate, which makes a speed-up drop frames instead of
@@ -157,7 +151,6 @@ impl VideoProcessor {
             curves: None,
             hue_shift: None,
             color_balance: None,
-            color_balance_requested: false,
             selective_color: None,
             output_fps: None,
             dehaze: None,
@@ -344,6 +337,13 @@ impl VideoProcessor {
             if let Some(spec) = &self.selective_color {
                 validate_selective_color(spec)?;
             }
+            if let Some(spec) = &self.color_balance {
+                ensure!(
+                    parse_color_balance(spec).is_some(),
+                    "Malformed --color-balance {spec:?}; expected \"rs:gs:bs,rm:gm:bm,rh:gh:bh\", each value from -1 to 1"
+                );
+            }
+            self.validate_scale()?;
             self.effective_rate()?;
             return Ok(());
         }
@@ -372,7 +372,7 @@ impl VideoProcessor {
             ("--vibrance", self.vibrance.is_some()),
             ("--selective-color", self.selective_color.is_some()),
             ("--hue-shift", self.hue_shift.is_some()),
-            ("--color-balance", self.color_balance_requested),
+            ("--color-balance", self.color_balance.is_some()),
             ("--denoise", self.denoise.is_some()),
             ("--sharpen", self.sharpen.is_some()),
         ];
@@ -414,6 +414,16 @@ impl VideoProcessor {
             "Invalid --saturation {saturation} for HDR output; must be between 0.0 and 2.0",
             saturation = self.saturation
         );
+        self.validate_scale()
+    }
+
+    fn validate_scale(&self) -> Result<()> {
+        if let Some(spec) = &self.scale {
+            ensure!(
+                parse_scale(spec).is_some(),
+                "Malformed --scale {spec:?}; expected e.g. \"1920x1080\" or \"1920:-1\""
+            );
+        }
         Ok(())
     }
 
@@ -472,33 +482,10 @@ impl VideoProcessor {
         self
     }
 
-    pub fn color_balance_str(mut self, balance_str: &str) -> Self {
-        self.color_balance_requested = true;
-        // Parse color balance string format: "rs:gs:bs,rm:gm:bm,rh:gh:bh"
-        let parts: Vec<&str> = balance_str.split(',').collect();
-        if parts.len() == 3 {
-            let shadows: Vec<f32> = parts[0].split(':').filter_map(|s| s.parse().ok()).collect();
-            let midtones: Vec<f32> = parts[1].split(':').filter_map(|s| s.parse().ok()).collect();
-            let highlights: Vec<f32> = parts[2].split(':').filter_map(|s| s.parse().ok()).collect();
-
-            if shadows.len() == 3 && midtones.len() == 3 && highlights.len() == 3 {
-                self.color_balance = Some((
-                    shadows[0],
-                    shadows[1],
-                    shadows[2],
-                    midtones[0],
-                    midtones[1],
-                    midtones[2],
-                    highlights[0],
-                    highlights[1],
-                    highlights[2],
-                ));
-                return self;
-            }
-        }
-        log::warn!(
-            "Ignoring malformed --color-balance {balance_str:?}; expected \"rs:gs:bs,rm:gm:bm,rh:gh:bh\""
-        );
+    /// `"rs:gs:bs,rm:gm:bm,rh:gh:bh"`: shadows, midtones and highlights, each
+    /// value from -1 to 1. [`validate`](Self::validate) refuses anything else.
+    pub fn color_balance_str(mut self, balance: &str) -> Self {
+        self.color_balance = Some(balance.to_string());
         self
     }
 
@@ -959,12 +946,7 @@ impl VideoProcessor {
         if !self.auto_rotate {
             cmd = cmd.disable_autorotate();
         }
-        if let Some(ref scale_str) = self.scale {
-            let Some((width, height)) = parse_scale(scale_str) else {
-                bail!(
-                    "Malformed --scale {scale_str:?}; expected e.g. \"1920x1080\" or \"1920:-1\""
-                );
-            };
+        if let Some((width, height)) = self.scale.as_deref().and_then(parse_scale) {
             cmd = cmd.scale(width, height);
         }
 
@@ -1102,23 +1084,15 @@ impl VideoProcessor {
         if let Some(hue_shift) = self.hue_shift {
             cmd = cmd.hue_shift(hue_shift);
         }
-        if let Some(balance) = self.color_balance {
-            cmd = cmd.color_balance(
-                (balance.0, balance.1, balance.2),
-                (balance.3, balance.4, balance.5),
-                (balance.6, balance.7, balance.8),
-            );
+        let balance = self.color_balance.as_deref().and_then(parse_color_balance);
+        if let Some([shadows, midtones, highlights]) = balance {
+            cmd = cmd.color_balance(shadows.into(), midtones.into(), highlights.into());
         }
         if let Some(ref selective) = self.selective_color {
             cmd = cmd.selective_color(selective);
         }
-        if let Some(ref scale_str) = self.scale {
-            match parse_scale(scale_str) {
-                Some((width, height)) => cmd = cmd.scale(width, height),
-                None => log::warn!(
-                    "Ignoring malformed --scale {scale_str:?}; expected e.g. \"1920x1080\" or \"1920:-1\""
-                ),
-            }
+        if let Some((width, height)) = self.scale.as_deref().and_then(parse_scale) {
+            cmd = cmd.scale(width, height);
         }
         cmd
     }
@@ -1508,9 +1482,22 @@ fn validate_selective_color(spec: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parse `"rs:gs:bs,rm:gm:bm,rh:gh:bh"`: shadows, midtones and highlights, each
+/// value from -1 to 1.
+fn parse_color_balance(spec: &str) -> Option<[[f32; 3]; 3]> {
+    let triple = |part: &str| -> Option<[f32; 3]> {
+        let values: Option<Vec<f32>> = part
+            .split(':')
+            .map(|v| v.trim().parse().ok().filter(|v| (-1.0..=1.0).contains(v)))
+            .collect();
+        values?.try_into().ok()
+    };
+    let triples: Option<Vec<_>> = spec.split(',').map(triple).collect();
+    triples?.try_into().ok()
+}
+
 /// Parse a `--scale` spec (`"WxH"` or `"W:H"`; `-1` = auto height). Returns
-/// `None` for malformed input so the caller can warn instead of silently
-/// dropping it.
+/// `None` for malformed input, which [`VideoProcessor::validate`] refuses.
 fn parse_scale(spec: &str) -> Option<(i32, i32)> {
     let (w, h) = spec.split_once('x').or_else(|| spec.split_once(':'))?;
     let width: i32 = w.trim().parse().ok()?;
@@ -1854,10 +1841,32 @@ mod tests {
                 "{balance}: {error}"
             );
         }
-        // Rec.709 output keeps warning and ignoring a malformed value.
-        let sdr = VideoProcessor::new("in.mp4", "out.mp4").color_balance_str("oops");
-        assert!(sdr.validate().is_ok());
-        assert_eq!(sdr.color_balance, None);
+    }
+
+    #[test]
+    fn malformed_color_balance_and_scale_are_refused() {
+        let new = || VideoProcessor::new("in.mp4", "out.mp4");
+        for (balance, valid) in [
+            ("-0.05:0.05:0.1,0:0:-0.05,0.05:-0.05:-0.1", true),
+            ("oops", false),
+            // Not to be read as 0.1:0.2:0.3.
+            ("0.1:oops:0.2:0.3,0:0:0,0:0:0", false),
+            ("0:0:0,0:0:0", false),
+            ("2:0:0,0:0:0,0:0:0", false),
+            ("NaN:0:0,0:0:0,0:0:0", false),
+        ] {
+            let result = new().color_balance_str(balance).validate();
+            assert_eq!(result.is_ok(), valid, "{balance}: {result:?}");
+        }
+        let hdr = || {
+            new()
+                .input_color(crate::InputColor::DjiDLogDGamut)
+                .output_color(crate::OutputColor::Rec2100Hlg)
+        };
+        for (route, processor) in [("Rec.709", new()), ("HDR", hdr())] {
+            let result = processor.scale("1920").validate();
+            assert!(result.is_err(), "{route}");
+        }
     }
 
     #[test]
