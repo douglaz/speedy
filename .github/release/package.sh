@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
 # Pack each BINARIES/speedy-PLATFORM/speedy[.exe] with the README and the licences into
 # OUT/speedy-PLATFORM.tar.gz (.zip for Windows), and list the checksums in OUT/SHA256SUMS.
+# OUT must not exist yet.
 # Usage: package.sh BINARIES OUT
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-mkdir -p "$2"
+mkdir "$2"
 out=$(cd "$2" && pwd)
 cd "$1"
 
-for name in speedy-*; do
+# Each of these is tested before the release. Nothing may be missing, or come along untested.
+names=(speedy-linux-x86_64-static speedy-macos-aarch64 speedy-macos-x86_64 speedy-windows-x86_64)
+if [ "$(ls -A)" != "$(printf '%s\n' "${names[@]}")" ]; then
+  echo "Expected ${names[*]}, but there is:" >&2
+  ls -A >&2
+  exit 1
+fi
+
+for name in "${names[@]}"; do
   install -m 644 "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$name/"
   if [[ $name == speedy-windows-* ]]; then
     # The test machine has Microsoft's C++ runtime, a user's may not.
