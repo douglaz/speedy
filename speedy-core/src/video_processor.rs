@@ -1214,8 +1214,8 @@ impl VideoProcessor {
             segments.push(stabilized);
         }
         if stitch.is_some() {
-            drop(bar.step("Joining clips"));
-            stabilize::concat(&segments, output)?;
+            let total = total_length(&infos) / self.speed_multiplier;
+            stabilize::concat_with(&segments, output, total, bar.step("Joining clips"))?;
         }
         if infos.iter().any(|clip| clip.has_audio)
             && let Err(e) = self.add_stabilized_sound(infos, &streams, &segments, output, bar)

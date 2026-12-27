@@ -123,6 +123,27 @@ fn a_cover_before_the_film_does_not_become_the_output() -> Result<()> {
     Ok(())
 }
 
+/// The two passes on their own, as the library offers them.
+#[test]
+fn the_passes_of_a_stabilization_take_the_film_too() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clips(dir)?;
+    cover_first(dir, "covered.mp4", "first.mp4")?;
+    let [input, output, trf] = ["first.mp4", "out.mkv", "t.trf"].map(|name| dir.join(name));
+    let params = stabilize::VidstabParams::default();
+    let options = stabilize::EncodeOpts {
+        codec: "libx264",
+        rate: None,
+        threads: None,
+    };
+    stabilize::detect(&input, &trf, &params, 1)?;
+    stabilize::transform(&input, &output, &trf, &options, &params, 1)?;
+    assert_eq!(stabilize::frame_count(&output), Some(30));
+    assert_eq!(get_video_info(&output)?.width, 128);
+    Ok(())
+}
+
 /// Before 9.1 ffprobe prints a rate of MPEG-TS twice if asked for that alone.
 #[test]
 fn a_transport_stream_keeps_its_exact_rate() -> Result<()> {

@@ -79,6 +79,18 @@ fn a_stitch_counts_all_its_clips() -> Result<()> {
     Ok(())
 }
 
+/// Without `concat_normalize` only the first input is played.
+#[test]
+fn inputs_that_are_not_played_do_not_count() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "in.mp4", 16)?;
+    let (result, calls) = run(&command(dir, &["in.mp4", "in.mp4", "in.mp4"]));
+    result?;
+    assert_honest(&calls);
+    Ok(())
+}
+
 #[test]
 fn without_a_length_there_is_a_sign_of_life() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -110,5 +122,30 @@ fn a_failed_run_tells_the_reason_and_never_100_percent() -> Result<()> {
     // What the file says about its owner stays out of it.
     assert!(!error.contains("Caf"), "{error}");
     assert!(calls.is_empty(), "{calls:?}");
+    Ok(())
+}
+
+/// More metadata than is kept of the messages, so that these begin anew in the
+/// middle of it.
+#[test]
+fn long_metadata_stays_out_of_the_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "in.mp4", 1)?;
+    let title = "+48.2000+016.3000/".repeat(10) + "\\\n";
+    let title = format!(
+        ";FFMETADATA1\ntitle={title}end\n",
+        title = title.repeat(1000)
+    );
+    std::fs::write(dir.join("title.txt"), title)?;
+    let made = Command::new("ffmpeg")
+        .current_dir(dir)
+        .args("-v error -i in.mp4 -i title.txt -map_metadata 1 -c copy long.mp4".split(' '))
+        .status()?;
+    ensure!(made.success(), "could not generate long.mp4");
+    let (result, _) = run(&command(dir, &["long.mp4"]).video_codec("no_such_encoder"));
+    let error = format!("{error:#}", error = result.expect_err("it succeeded"));
+    assert!(error.contains("no_such_encoder"), "{error}");
+    assert!(!error.contains("+016"), "{error}");
     Ok(())
 }

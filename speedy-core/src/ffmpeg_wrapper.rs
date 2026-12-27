@@ -70,14 +70,20 @@ enum Event {
     Success,
 }
 
+/// The length of an output, on which its percentages count.
+#[derive(Clone, Copy)]
+pub(crate) enum Length {
+    /// In seconds. 0 if it is unknown.
+    Seconds(f64),
+    /// That of the first `count` inputs together, played `speed` times as fast.
+    Inputs { count: usize, speed: f64 },
+}
+
 /// Run an FFmpeg with the [`PROGRESS`] options to its end, or until
 /// [`interrupt_flag`] is set. For the callback see [`FFmpegCommand::execute`].
-/// `total` is the length of the output in seconds. Without one it is that of the
-/// inputs together, played `speed` times as fast.
 pub(crate) fn follow(
     command: &mut Command,
-    total: Option<f64>,
-    speed: f64,
+    length: Length,
     callback: impl Fn(f64, String) + Send + 'static,
 ) -> Result<()> {
     ensure_not_interrupted()?;
@@ -89,8 +95,15 @@ pub(crate) fn follow(
     // Sending fails only once the callback has panicked, which stops nothing.
     let (events, received) = mpsc::channel();
     let inputs = events.clone();
+    let mut expected = match length {
+        Length::Seconds(_) => 0,
+        Length::Inputs { count, .. } => count,
+    };
     let messages = read_messages(stderr, move |line| {
-        if let Some(length) = input_length(line) {
+        if expected > 0
+            && let Some(length) = input_length(line)
+        {
+            expected -= 1;
             let _ = inputs.send(Event::Input(length));
         }
     });
@@ -104,7 +117,7 @@ pub(crate) fn follow(
         Ok(Vec::new())
     });
     // On a thread of its own, so that FFmpeg never waits for it.
-    let reporter = thread::spawn(move || report(&received, total, speed, callback));
+    let reporter = thread::spawn(move || report(&received, length, callback));
 
     // With FFmpeg gone, one way or the other, all threads come to an end.
     let status = child.wait();
@@ -135,12 +148,7 @@ pub(crate) fn follow(
 
 /// Turn events into calls of `callback`, until there are no more. It gets the
 /// newest state only, so that a slow one does not fall behind.
-fn report(
-    events: &mpsc::Receiver<Event>,
-    total: Option<f64>,
-    speed: f64,
-    callback: impl Fn(f64, String),
-) {
+fn report(events: &mpsc::Receiver<Event>, length: Length, callback: impl Fn(f64, String)) {
     let mut inputs = 0.0;
     let mut reached = 0.0;
     while let Ok(event) = events.recv() {
@@ -153,7 +161,10 @@ fn report(
             }
         }
         let Some(time) = output else { continue };
-        let total = total.unwrap_or(inputs / speed);
+        let total = match length {
+            Length::Seconds(seconds) => seconds,
+            Length::Inputs { speed, .. } => inputs / speed,
+        };
         if total > 0.0 {
             // 100% is for success. The length may be a bit off, too.
             let percent = (time / total * 100.0).min(99.9);
@@ -243,10 +254,16 @@ impl Messages {
         self.left_out += excess;
     }
 
-    fn into_bytes(self) -> Vec<u8> {
+    fn into_bytes(mut self) -> Vec<u8> {
         let mut bytes = self.first;
         if self.left_out > 0 {
-            bytes.extend(format!("\n[{left} bytes left out]\n", left = self.left_out).bytes());
+            // Go on with a whole line: the rest of one does not show whether it
+            // was indented, as private metadata is.
+            let end = self.last.iter().position(|&byte| byte == b'\n');
+            let rest = end.map_or(self.last.len(), |end| end + 1);
+            self.last.drain(..rest);
+            let left = self.left_out + rest;
+            bytes.extend(format!("\n[{left} bytes left out]\n").bytes());
         }
         bytes.extend(self.last);
         bytes
@@ -417,7 +434,7 @@ pub(crate) fn add_sound(
     }
     let total: f64 = clips.iter().map(|(_, clip)| clip.duration).sum();
     let command = command.arg(absolutize(output));
-    follow(command, Some(total / speed), 1.0, progress)
+    follow(command, Length::Seconds(total / speed), progress)
 }
 
 /// FFmpeg command builder with fluent interface
@@ -522,7 +539,8 @@ impl FFmpegCommand {
 
     /// Provide the length of the output in seconds, after any change of speed,
     /// for the percentages of [`execute`](Self::execute). Without it they count
-    /// on the length of all inputs, by the factor of [`speed`](Self::speed).
+    /// on the length of the input, or of all inputs if they are stitched, by the
+    /// factor of [`speed`](Self::speed).
     pub fn total_duration(mut self, seconds: f64) -> Self {
         self.total_duration = Some(seconds);
         self
@@ -1124,7 +1142,7 @@ impl FFmpegCommand {
     ///
     /// The callback gets how much of the output is written, in percent of its
     /// length, and a text that says the same. The length is that of
-    /// [`total_duration`](Self::total_duration), else that of the inputs by the
+    /// [`total_duration`](Self::total_duration), else that of what it plays, by the
     /// speed; options such as `-t` do not count. The percentage only rises, and
     /// reaches 100 when FFmpeg has succeeded, and only then. While the length is
     /// unknown it is 0, and the text tells the seconds that are written.
@@ -1140,8 +1158,17 @@ impl FFmpegCommand {
     {
         let mut cmd = self.command(&PROGRESS);
         log::info!("Executing FFmpeg command: {cmd:?}");
-        let total = self.total_duration.filter(|&total| total > 0.0);
-        follow(&mut cmd, total, self.speed, progress_callback)
+        let length = match self.total_duration {
+            Some(total) if total > 0.0 => Length::Seconds(total),
+            _ => Length::Inputs {
+                count: self
+                    .concat_normalize
+                    .as_ref()
+                    .map_or(1, |_| self.inputs.len()),
+                speed: self.speed,
+            },
+        };
+        follow(&mut cmd, length, progress_callback)
     }
 }
 

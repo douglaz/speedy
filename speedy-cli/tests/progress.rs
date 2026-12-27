@@ -75,6 +75,9 @@ fn assert_honest_bar(args: &str, steps: &[&str]) -> Result<()> {
     let paced = if steps.is_empty() { 20..80 } else { 2..24 };
     let seen = percents.iter().filter(|p| paced.contains(*p)).count();
     assert!(seen >= 2, "{args}: {percents:?}");
+    // Not even a step is told to be complete before its output is checked.
+    let early = drawings.iter().find(|line| line.contains("100.0%"));
+    assert_eq!(early, None, "{args}");
     let middle = percents.iter().any(|p| (20..80).contains(p));
     assert!(middle, "{args}: {percents:?}");
     for step in steps {
@@ -107,6 +110,12 @@ fn the_bar_goes_once_over_all_steps_of_a_stabilized_run() -> Result<()> {
         "Adding sound: ",
     ];
     assert_honest_bar("-i clip.mp4 --speed 4 --stabilize", &steps)
+}
+
+#[test]
+fn the_bar_covers_the_join_of_stabilized_clips() -> Result<()> {
+    let steps = ["1/2 steadying: ", "2/2 grading: ", "Joining clips: "];
+    assert_honest_bar("-i clip.mp4 clip.mp4 --speed 8 --stabilize", &steps)
 }
 
 /// Run with a stand-in that runs `hook` before each FFmpeg that writes a file.

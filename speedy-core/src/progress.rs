@@ -1,6 +1,7 @@
 //! The progress bar that a terminal shows during a run.
 
 use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -10,12 +11,25 @@ use indicatif::{ProgressBar, ProgressStyle, WeakProgressBar};
 static SHOWN: Mutex<Option<WeakProgressBar>> = Mutex::new(None);
 
 /// Call `print`, which may write lines to the terminal, without leaving parts of
-/// the progress bar between them. A logger is the place to use this.
+/// the progress bar between them. A logger is the place to use this. The bar
+/// stands still meanwhile, so `print` must not wait for another thread that
+/// calls this, too.
 pub fn beside_progress_bar(print: impl FnOnce()) {
+    thread_local!(static PRINTING: Cell<bool> = const { Cell::new(false) });
+    // The bar is locked while it prints. A logger may log something itself.
+    if PRINTING.get() {
+        return print();
+    }
     let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    match shown.and_then(|bar| bar.upgrade()) {
-        Some(bar) => bar.suspend(print),
-        None => print(),
+    let Some(bar) = shown.and_then(|bar| bar.upgrade()) else {
+        return print();
+    };
+    PRINTING.set(true);
+    // A panic under the lock would make every later use of the bar panic.
+    let printed = bar.suspend(|| catch_unwind(AssertUnwindSafe(print)));
+    PRINTING.set(false);
+    if let Err(panic) = printed {
+        resume_unwind(panic);
     }
 }
 
@@ -67,7 +81,12 @@ impl Bar {
                 bar.set_style(known.clone());
                 bar.set_position(all);
             }
-            bar.set_message(text.replacen("Processing", &name, 1));
+            // FFmpeg is done, but its output may still be checked and made again.
+            bar.set_message(if percent < 100.0 {
+                text.replacen("Processing", &name, 1)
+            } else {
+                format!("{name}: finishing")
+            });
         };
         show(0.0, "Processing".to_string());
         show
@@ -80,5 +99,25 @@ impl Bar {
             // What comes next gets a line of its own.
             eprintln!();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_logger_that_logs_or_panics_does_not_block_the_bar() -> Result<()> {
+        let bar = Bar::new(1)?;
+        let mut printed = 0;
+        beside_progress_bar(|| beside_progress_bar(|| printed += 1));
+        assert_eq!(printed, 1);
+        let panic = catch_unwind(|| beside_progress_bar(|| panic!("no space for the log")));
+        assert!(panic.is_err());
+        beside_progress_bar(|| beside_progress_bar(|| printed += 1));
+        assert_eq!(printed, 2);
+        bar.step("Printing")(50.0, "Processing: 50.0%".to_string());
+        bar.finish();
+        Ok(())
     }
 }

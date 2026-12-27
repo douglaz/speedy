@@ -22,7 +22,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
 use crate::ffmpeg_wrapper::{
-    PROGRESS, absolutize, count_packets, ensure_not_interrupted, follow, is_mp4_family, tool,
+    Length, PROGRESS, absolutize, count_packets, ensure_not_interrupted, follow, is_mp4_family,
+    map_film, probe, tool,
 };
 use crate::{FFmpegCommand, RateControl};
 
@@ -116,6 +117,7 @@ pub(crate) fn detect_with(
     // Absolutize input now: ffmpeg runs from the .trf directory below, so a
     // relative input would otherwise resolve against that, not the caller's cwd.
     let input_abs = absolutize(input);
+    let film = map_film(&probe(&input_abs)?.film);
     let mut reason = anyhow!("no motion data was written");
     for attempt in 1..=attempts {
         if let Err(e) = std::fs::remove_file(trf)
@@ -132,8 +134,13 @@ pub(crate) fn detect_with(
             .args(PROGRESS)
             .arg("-i")
             .arg(&input_abs)
+            .args(&film)
             .args(["-vf", &vf, "-f", "null", "-"]);
-        let ran = follow(&mut command, None, 1.0, progress.clone());
+        let length = Length::Inputs {
+            count: 1,
+            speed: 1.0,
+        };
+        let ran = follow(&mut command, length, progress.clone());
         ensure_not_interrupted()?;
         let wrote = trf.metadata().map(|m| m.len() > 0).unwrap_or(false);
         match ran {
@@ -180,6 +187,7 @@ pub(crate) fn transform_with(
     // Absolutize input/output now: ffmpeg runs from the .trf directory below,
     // so relative paths would otherwise resolve against that, not the cwd.
     let input_abs = absolutize(input);
+    let film = probe(&input_abs)?.film;
     let want = frame_count(&input_abs);
     // optzoom=1 crops just enough to hide the stabilization borders; the unsharp
     // counters the softening introduced by the warp interpolation. The trailing
@@ -202,6 +210,7 @@ pub(crate) fn transform_with(
     for attempt in 1..=attempts {
         let mut cmd = FFmpegCommand::new(&input_abs, &output_abs)
             .video_filter(&vf)
+            .films(vec![film.clone()])
             .video_codec(enc.codec)
             .rate_control(enc.rate)
             .video_only()
@@ -241,6 +250,17 @@ pub(crate) fn transform_with(
 /// in that same per-run temp dir, so concurrent runs don't share it. The output
 /// is absolutized so the working-directory change can't redirect it.
 pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
+    concat_with(segments, output, 0.0, |_, _| {})
+}
+
+/// [`concat`] with a callback as that of [`FFmpegCommand::execute`], for an
+/// output of `total` seconds, or 0 if that is unknown.
+pub(crate) fn concat_with(
+    segments: &[PathBuf],
+    output: &Path,
+    total: f64,
+    progress: impl Fn(f64, String) + Send + 'static,
+) -> Result<()> {
     if segments.is_empty() {
         bail!("no segments to concat");
     }
@@ -276,7 +296,7 @@ pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
     if is_mp4_family(&output_abs) {
         cmd.args(["-movflags", "+faststart"]);
     }
-    let joined = follow(cmd.arg(&output_abs), None, 1.0, |_, _| {});
+    let joined = follow(cmd.arg(&output_abs), Length::Seconds(total), progress);
     if let Err(e) = std::fs::remove_file(&list) {
         log::debug!(
             "could not remove concat list {list}: {e}",
