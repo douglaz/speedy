@@ -633,12 +633,16 @@ fn metadata_text(tags: &Value) -> String {
     for (key, value) in tags.filter_map(|(key, value)| Some((key, value.as_str()?))) {
         for (part, end) in [(key.as_str(), '='), (value, '\n')] {
             for c in part.chars() {
-                if matches!(c, '=' | ';' | '#' | '\\' | '\n' | '\r') {
+                if matches!(c, '=' | ';' | '#' | '[' | '\\' | '\n' | '\r') {
                     text.push('\\');
                 }
                 text.push(c);
             }
             text.push(end);
+        }
+        // FFmpeg would take the next line for a part of this one.
+        if value.ends_with('\\') {
+            text.push('\n');
         }
     }
     text
@@ -1698,12 +1702,13 @@ impl Probe {
             // word on it, but FFmpeg always notices if such a file is cut.
             let is_cut = messages.contains("] File ended prematurely")
                 || messages.contains(": partial file")
-                || stream.is_some()
+                || output.status.success()
+                    && stream.is_some()
                     && found < end - TOLERANCE
                     && !is_fragmented(path).unwrap_or(false);
             ensure!(
-                !output.status.success() || !is_cut,
-                "The end of {path} is missing: it should last {end:.1} s. Was it copied completely? To use what is there, first make a new file of it, with: ffmpeg -i {path} -c copy NEW_FILE",
+                !is_cut,
+                "The end of {path} is missing: it should last {end:.1} s. Was it copied completely? To use what is there, first make a new file of it, with: ffmpeg -i CLIP -c copy NEW_CLIP",
                 path = path.display()
             );
         }

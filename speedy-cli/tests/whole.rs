@@ -231,15 +231,24 @@ fn assert_tags(routes: &[&str]) -> Result<()> {
             ";FFMETADATA1\ncreation_time={year}-05-04T03:02:01Z\ncamera=Tester{year}\ncomment=one\\\r\\\ntwo\\=2\n"
         );
         std::fs::write(dir.join("tags"), tags)?;
-        let line = format!("-i a.mp4 -i tags -map_metadata 1 -t 0.5 -c copy {sound}");
+        // Both could swallow the tags after them.
+        let odd = "-metadata [STREAM]a=b -metadata album=end\\";
+        let line = format!("-i a.mp4 -i tags -map_metadata 1 {odd} -t 0.5 -c copy {sound}");
         ffmpeg(dir, &format!("{line} -movflags use_metadata_tags {name}"))?;
     }
     for route in routes {
         let (done, log) = speedy(dir, &format!("{route} -o out.mp4 --codec h265"))?;
         assert!(done, "{route}: {log}");
         let found = entries(dir, "format_tags:stream=codec_tag_string", "out.mp4")?;
-        let date = "creation_time=2021-05-04T03:02:01";
-        for wanted in [date, "camera=Tester2021", "comment=one\ntwo=2", "=hvc1"] {
+        let date = "TAG:creation_time=2021-05-04T03:02:01";
+        for wanted in [
+            date,
+            "TAG:camera=Tester2021",
+            "TAG:comment=one\ntwo=2",
+            "TAG:album=end\\\n",
+            "TAG:[STREAM]a=b",
+            "=hvc1",
+        ] {
             assert!(found.contains(wanted), "{route}, {wanted}: {found}");
         }
     }
