@@ -607,7 +607,7 @@ impl VideoProcessor {
 
         // Refuse an unsupported configuration before any ffmpeg work.
         self.validate()?;
-        self.check_output()?;
+        let old = self.check_output()?;
         if let Some(lut) = &self.lut_file {
             std::fs::metadata(lut)
                 .with_context(|| format!("Cannot use the LUT {lut}", lut = lut.display()))?;
@@ -676,8 +676,10 @@ impl VideoProcessor {
             self.encode(probes, profile_lut, &encoded, &bar)?;
             bar
         };
+        // This can take a while, in which the run may still be interrupted.
+        let stored = store(&encoded);
         ensure_not_interrupted()?;
-        if let Err(e) = self.publish(&encoded) {
+        if let Err(e) = stored.and_then(|()| self.publish(&encoded, old.as_ref())) {
             // Hours of work, maybe: leave it to the user, not to the clean-up.
             let _ = staging.keep();
             return Err(e.context(format!(
@@ -908,10 +910,19 @@ impl VideoProcessor {
         Ok((staging, file))
     }
 
-    /// Move the finished encode to the output path in one step.
-    fn publish(&self, finished: &Path) -> Result<()> {
-        // Look again: the encode may have taken hours.
-        if let Some(old) = self.check_output()? {
+    /// Move the finished encode to the output path in one step, if what is there is
+    /// still the `old` file that was there at the start, or nothing.
+    fn publish(&self, finished: &Path, old: Option<&Metadata>) -> Result<()> {
+        // Look again: the encode may have taken hours. Somebody may have moved a
+        // file there, even an input, of which that is then the only copy.
+        let now = self.check_output()?;
+        let state = |file: &Metadata| (file.len(), file.modified().ok());
+        ensure!(
+            now.is_none() || now.as_ref().map(state) == old.map(state),
+            "{output} is not the file that was there when the run started, or that has changed",
+            output = self.output_path.display()
+        );
+        if let Some(old) = now {
             copy_access(&self.output_path, &old, finished)
                 .context("Failed to copy the permissions of the old output")?;
         }
@@ -1429,6 +1440,38 @@ impl VideoProcessor {
             sound.sounds.truncate(1);
         }
     }
+}
+
+/// Have the system write a finished video to the disk itself. Else a loss of power
+/// soon after could leave an empty file in the place of the old output.
+fn store(finished: &Path) -> Result<()> {
+    // Windows wants the right to write for this.
+    let file = OpenOptions::new().write(true).open(finished);
+    match file.and_then(|file| file.sync_all()) {
+        Err(e) if !cannot_sync(&e) => {
+            Err(e).context("The system could not write the finished video to the disk")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `error` says that the file system has no such function. Some network
+/// and user space ones do not.
+fn cannot_sync(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        use libc::{EINVAL, ENOSYS, ENOTSUP, ENOTTY, EOPNOTSUPP};
+        // The last two are the same on Linux, but not on macOS.
+        let codes = [EINVAL, ENOSYS, ENOTTY, ENOTSUP, EOPNOTSUPP];
+        error
+            .raw_os_error()
+            .is_some_and(|code| codes.contains(&code))
+    }
+    #[cfg(not(unix))]
+    matches!(
+        error.kind(),
+        ErrorKind::Unsupported | ErrorKind::InvalidInput
+    )
 }
 
 fn start_of_picture(path: &Path, stream: &[String]) -> Result<f64> {
