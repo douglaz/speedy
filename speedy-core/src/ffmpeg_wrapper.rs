@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -31,6 +31,8 @@ pub(crate) fn ensure_not_interrupted() -> Result<()> {
 pub(crate) fn tool(program: &str) -> Command {
     let mut command = Command::new(program);
     command.stdin(Stdio::null());
+    // Its messages are read, and colors would hide them.
+    command.env_remove("AV_LOG_FORCE_COLOR");
     command
 }
 
@@ -99,7 +101,15 @@ pub(crate) fn follow(
         Length::Seconds(_) => 0,
         Length::Inputs { count, .. } => count,
     };
+    let incomplete = Arc::new(OnceLock::new());
+    let noted = incomplete.clone();
     let messages = read_messages(stderr, move |line| {
+        // Older ones, such as 5.1, can end with 0 all the same if the disk is full.
+        if line.starts_with(b"Error writing trailer of ")
+            || line.starts_with(b"Error closing file ")
+        {
+            let _ = noted.set(String::from_utf8_lossy(line).trim_end().to_string());
+        }
         if expected > 0
             && let Some(length) = input_length(line)
         {
@@ -122,7 +132,8 @@ pub(crate) fn follow(
     // With FFmpeg gone, one way or the other, all threads come to an end.
     let status = child.wait();
     let (messages, progress) = (joined(messages), joined(progress));
-    if status.as_ref().is_ok_and(ExitStatus::success) {
+    let incomplete = incomplete.get();
+    if incomplete.is_none() && status.as_ref().is_ok_and(ExitStatus::success) {
         let _ = events.send(Event::Success);
     }
     drop(events);
@@ -134,14 +145,22 @@ pub(crate) fn follow(
     let messages = messages?;
     let messages = String::from_utf8_lossy(&messages);
     log::debug!("Messages of FFmpeg:\n{messages}");
-    if !status.success() {
+    if incomplete.is_some() || !status.success() {
         // Encoders print up to 20 lines of statistics after the reason. What
         // FFmpeg tells about itself and the files is indented: its build, and
         // metadata such as the place of a recording, which is not for an error.
         let told = |line: &&str| !line.is_empty() && !line.starts_with(' ');
         let lines: Vec<_> = messages.lines().filter(told).collect();
-        let last = lines[lines.len().saturating_sub(30)..].join("\n");
-        return Err(Failed { status, last }.into());
+        let mut last = lines[lines.len().saturating_sub(30)..].join("\n");
+        if let Some(reason) = incomplete.filter(|reason| !last.contains(*reason)) {
+            last = format!("{reason}\n{last}");
+        }
+        return Err(Failed {
+            status,
+            last,
+            incomplete: incomplete.is_some(),
+        }
+        .into());
     }
     Ok(())
 }
@@ -151,11 +170,13 @@ pub(crate) fn follow(
 struct Failed {
     status: ExitStatus,
     last: String,
+    /// Whether it said that it could not write the end of the output.
+    incomplete: bool,
 }
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let Self { status, last } = self;
+        let Self { status, last, .. } = self;
         write!(f, "FFmpeg failed ({status}). Its last messages:\n{last}")
     }
 }
@@ -166,6 +187,7 @@ impl std::error::Error for Failed {}
 /// none, nor is an error of the system, such as a full disk.
 fn is_reported(error: &anyhow::Error) -> bool {
     let failed = error.downcast_ref::<Failed>();
+    let failed = failed.filter(|failed| !failed.incomplete);
     let Some(code) = failed.and_then(|failed| failed.status.code()) else {
         return false;
     };
@@ -197,7 +219,11 @@ fn ensure_success(output: &Output, reason: impl FnOnce() -> String) -> Result<()
     }
     let last = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let status = output.status;
-    let failed = anyhow::Error::from(Failed { status, last });
+    let failed = anyhow::Error::from(Failed {
+        status,
+        last,
+        incomplete: false,
+    });
     ensure!(!is_reported(&failed), reason());
     Err(failed)
 }
