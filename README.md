@@ -127,10 +127,20 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 - The output has to be a regular file: links, devices and playlists (`.m3u8`,
   `.mpd`) are refused. The video is first written inside a private
   `.speedy-tmp-*` directory next to it. A killed run leaves that behind, for you
-  to delete. So does a run that cannot move the video out, or cannot add the
-  sound to a stabilized one; it says where it is.
+  to delete. So does a run that cannot move the video out, for example because
+  another file got there meanwhile, or cannot add the sound to a stabilized one;
+  it says where it is.
 - `--bitrate` replaces the constant quality of the preset or the default. ProRes
   takes neither flag.
+- A single clip keeps all its sound tracks. If the output format cannot hold
+  them, or not all can be used, Speedy says which are left out. Stitches use the
+  first track of each clip.
+- A folder as input means the videos directly in it, without the `._*` files that
+  macOS leaves on some drives.
+- `--stabilize` keeps intermediate files in high quality, often larger than the
+  clips, in the system's folder for temporary files: one for a single clip, and
+  for a stitch all the stabilized clips and one more. To use another folder, set
+  `TMPDIR`, or `TMP` on Windows.
 - Clips of different size or orientation are scaled and padded to one frame.
 - Stabilization works in 8 bits, and on each clip on its own, so the smoothing
   never crosses a cut. For 10-bit H.265 from a preset that stabilizes, add

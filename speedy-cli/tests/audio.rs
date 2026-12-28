@@ -279,6 +279,129 @@ fn single_clip_retimes_a_start_after_another_track() -> Result<()> {
 }
 
 #[test]
+fn single_clip_keeps_all_its_sound_tracks() -> Result<()> {
+    assert_tracks(&[
+        ("two.mkv", "--speed 2", 2),
+        ("two.mkv", "--speed 0.5", 2),
+        ("two.mkv", "--contrast 1.1", 2),
+        ("two.mkv", "--codec h264", 2),
+        ("three.mkv", "--speed 2", 1),
+        ("three.mkv", "--codec h264", 1),
+    ])
+}
+
+#[test]
+fn stabilized_clip_keeps_all_its_sound_tracks() -> Result<()> {
+    assert_tracks(&[
+        ("two.mkv", "--stabilize", 2),
+        ("two.mkv", "--stabilize --speed 2", 2),
+        ("three.mkv", "--stabilize", 2),
+    ])
+}
+
+/// Two microphones, each with a start and a pitch of its own. The third track, if
+/// there is one, is of a kind that FFmpeg does not know.
+fn assert_tracks(cases: &[(&str, &str, usize)]) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "in.mov", 0.8, &words(LATE))?;
+    ffmpeg(
+        dir,
+        "-v error -copyts -i in.mov -itsoffset 0.5 -f lavfi -i sine=f=900:d=0.5,adelay=550 -map 0:v -map 0:a -map 1:a -c copy -c:a:1 pcm_s16le -metadata:s:a:0 language=eng -metadata:s:a:1 language=por two.mkv",
+    )?;
+    ffmpeg(
+        dir,
+        "-v error -copyts -i two.mkv -map 0 -map 0:a:0 -c copy -c:a:2 flac three.mkv",
+    )?;
+    patch(dir, "three.mkv", b"A_FLAC", b"A_NONE")?;
+    for &(input, route, tracks) in cases {
+        println!("{input} {route}");
+        encode(dir, &[input], &words(route))?;
+        let picture = flashes(dir, "out.mp4")?;
+        let kept = audio_tracks(dir, "out.mp4")?;
+        assert_eq!(kept.lines().count(), tracks, "{kept}");
+        for (track, language) in ["eng", "por"].iter().take(tracks).enumerate() {
+            ffmpeg(
+                dir,
+                &format!(
+                    "-v error -y -copyts -i out.mp4 -map 0:v -map 0:a:{track} -c copy one.mkv"
+                ),
+            )?;
+            let sound = samples(dir, "one.mkv")?;
+            assert_sync(&picture, &sound, 1);
+            assert_pitch(&sound, picture[0], [600.0, 900.0][track]);
+            let named =
+                "-v error -show_entries stream_tags=language -of csv=p=0 -select_streams a one.mkv";
+            let named = String::from_utf8(output(dir, "ffprobe", &words(named))?)?;
+            assert!(tracks == 1 || named.contains(language), "{track}: {named}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sound_tracks_that_are_left_out_are_named() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    clip(dir, "in.mov", 0.8, &words(LATE))?;
+    std::fs::write(dir.join("in.srt"), "1\n00:00:00,100 --> 00:00:01,000\nHi\n")?;
+    ffmpeg(
+        dir,
+        "-v error -i in.mov -i in.srt -map 0 -map 0:a -map 1 -c copy subtitles.mkv",
+    )?;
+    ffmpeg(
+        dir,
+        "-v error -i in.mov -f lavfi -i sine=d=20 -map 0 -map 1 -c:v copy -c:a aac -bsf:a:1 noise=amount=if(lt(n\\,110)\\,1e9\\,1) broken.mkv",
+    )?;
+    ffmpeg(
+        dir,
+        "-v error -i in.mov -map 0 -map 0:a -c copy -bsf:a:1 noise=drop=1 empty.mkv",
+    )?;
+    let fails = ffmpeg(dir, "-v quiet -i broken.mkv -map 0:a:1 -f null -").is_err();
+    for (inputs, route, warning) in [
+        // FFmpeg would lose the subtitles if it were told what to keep.
+        (
+            "subtitles.mkv",
+            "--quality 23",
+            "Only one of the 2 sound tracks",
+        ),
+        (
+            "subtitles.mkv in.mov",
+            "--quality 23",
+            "Only the first sound track of each",
+        ),
+        // FFmpeg 6.1 just leaves that track out. Later ones fail.
+        ("empty.mkv", "--speed 2", " of the 2 sound tracks"),
+        ("broken.mkv", "--speed 2", "Only one of the 2 sound tracks"),
+        ("broken.mkv", "--stabilize", "Only sound track 1 is kept"),
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_speedy"))
+            .current_dir(dir)
+            .args(["-o", "out.mp4"])
+            .args(words(route))
+            .arg("-i")
+            .args(words(inputs))
+            .output()?;
+        let log = String::from_utf8_lossy(&run.stderr);
+        ensure!(run.status.success(), "{inputs} {route}: {log}");
+        let left_out = fails || inputs != "broken.mkv";
+        assert_eq!(log.contains(warning), left_out, "{inputs} {route}: {log}");
+        let tracks = audio_tracks(dir, "out.mp4")?.lines().count();
+        assert_eq!(tracks, 2 - usize::from(left_out), "{inputs} {route}: {log}");
+        assert_eq!(flashes(dir, "out.mp4")?.len(), inputs.split(' ').count());
+    }
+    // A format without sound, and one without a picture.
+    ffmpeg(dir, "-v error -i in.mov -map 0 -map 0:a -c copy two.mkv")?;
+    for input in ["in.mov", "two.mkv"] {
+        for out in ["out.h264", "out.wav"] {
+            let args = ["-i", input, "-o", out];
+            output(dir, env!("CARGO_BIN_EXE_speedy"), &args)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn single_clip_retimes_sound_after_a_gap() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();

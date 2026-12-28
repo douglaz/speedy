@@ -75,6 +75,8 @@ struct StabilizedParts {
     infos: Vec<VideoInfo>,
     streams: Vec<Vec<String>>,
     segments: Vec<PathBuf>,
+    /// The usable sound tracks of a single clip, and when each starts.
+    tracks: Vec<(usize, f64)>,
     temp: TempDir,
 }
 
@@ -605,7 +607,7 @@ impl VideoProcessor {
 
         // Refuse an unsupported configuration before any ffmpeg work.
         self.validate()?;
-        self.check_output()?;
+        let old = self.check_output()?;
         if let Some(lut) = &self.lut_file {
             std::fs::metadata(lut)
                 .with_context(|| format!("Cannot use the LUT {lut}", lut = lut.display()))?;
@@ -644,6 +646,10 @@ impl VideoProcessor {
             log::warn!("stabilize_smoothing has no effect without stabilization enabled");
         }
 
+        if probes.len() > 1 && probes.iter().any(|clip| clip.sound_tracks > 1) {
+            log::warn!("Only the first sound track of each clip is used in a stitch");
+        }
+
         let profile_lut = self.wanted_profile_lut()?;
         let profile_lut = profile_lut.as_ref().map(|lut| lut.path.as_path());
         let (staging, encoded) = self.create_staging()?;
@@ -670,8 +676,10 @@ impl VideoProcessor {
             self.encode(probes, profile_lut, &encoded, &bar)?;
             bar
         };
+        // This can take a while, in which the run may still be interrupted.
+        let stored = store(&encoded);
         ensure_not_interrupted()?;
-        if let Err(e) = self.publish(&encoded) {
+        if let Err(e) = stored.and_then(|()| self.publish(&encoded, old.as_ref())) {
             // Hours of work, maybe: leave it to the user, not to the clean-up.
             let _ = staging.keep();
             return Err(e.context(format!(
@@ -691,7 +699,8 @@ impl VideoProcessor {
     }
 
     /// The unstabilized route: one ffmpeg command, written to `output`. Sound
-    /// must not stop a stitch: if that is why it fails, it is made without.
+    /// must not stop a stitch: if that is why it fails, it is made without. Nor
+    /// must more than one track stop a single clip: then only one is kept.
     fn encode(
         &self,
         mut probes: Vec<Probe>,
@@ -735,6 +744,36 @@ impl VideoProcessor {
                     .with_context(|| format!("Stitching failed with sound ({e:#}) and without"));
             }
         }
+        let cmd = self.command(&probes, profile_lut, output)?;
+        let tracks = probes[0].sound_tracks;
+        if probes.len() > 1 || tracks < 2 {
+            return cmd.execute(bar.step("Processing"));
+        }
+        if cmd.is_plain() && !probes[0].is_simple {
+            log::warn!(
+                "Only one of the {tracks} sound tracks is kept: without an adjustment, FFmpeg chooses what to keep of a file that also has subtitles or more than one picture"
+            );
+            return cmd.execute(bar.step("Processing"));
+        }
+        let Err(e) = cmd.execute(bar.step("Processing")) else {
+            // FFmpeg leaves out a track of which it could not decode anything.
+            match probe(output).map(|made| made.sound_tracks) {
+                Ok(kept) if kept < tracks => {
+                    log::warn!("Only {kept} of the {tracks} sound tracks had sound to keep");
+                }
+                _ => {}
+            }
+            return Ok(());
+        };
+        ensure_not_interrupted()?;
+        // Without a filter FFmpeg can do with less, such as no picture in a WAV.
+        let retry = cmd.is_plain() && !is_no_verdict(&e) || cmd.sound_is_to_blame(&e);
+        if !retry {
+            return Err(e);
+        }
+        log::warn!("Only one of the {tracks} sound tracks is kept, if any: {e:#}");
+        bar.restart();
+        probes[0].sound_tracks = 1;
         self.command(&probes, profile_lut, output)?
             .execute(bar.step("Processing"))
     }
@@ -746,7 +785,7 @@ impl VideoProcessor {
         profile_lut: Option<&Path>,
         output: &Path,
     ) -> Result<FFmpegCommand> {
-        Ok(self
+        let cmd = self
             .plan(&ProbedInputs {
                 infos: probes.iter().map(|clip| clip.info.clone()).collect(),
                 stitch_fps: stitch_rate(&probes[0]),
@@ -754,7 +793,15 @@ impl VideoProcessor {
                 profile_lut: profile_lut.map(Path::to_path_buf),
             })?
             .films(probes.iter().map(|clip| clip.film.clone()).collect())
-            .output(output))
+            .output(output);
+        let [Probe { sound_tracks, .. }] = probes else {
+            return Ok(cmd);
+        };
+        // Left alone, FFmpeg takes one track, or none for a format without sound.
+        if cmd.is_plain() && (*sound_tracks < 2 || !probes[0].is_simple) {
+            return Ok(cmd);
+        }
+        Ok(cmd.sound_tracks(*sound_tracks))
     }
 
     /// Complete what the probe says about the sound and the picture of stitched
@@ -776,7 +823,7 @@ impl VideoProcessor {
             let lost = picture - info.video_start.unwrap_or(picture);
             info.video_duration = Some(duration - lost.max(0.0));
             info.video_start = Some(picture);
-            check_sound(path, info)?;
+            check_sound(path, info, usize::from(info.has_audio))?;
         }
         Ok(())
     }
@@ -863,10 +910,19 @@ impl VideoProcessor {
         Ok((staging, file))
     }
 
-    /// Move the finished encode to the output path in one step.
-    fn publish(&self, finished: &Path) -> Result<()> {
-        // Look again: the encode may have taken hours.
-        if let Some(old) = self.check_output()? {
+    /// Move the finished encode to the output path in one step, if what is there is
+    /// still the `old` file that was there at the start, or nothing.
+    fn publish(&self, finished: &Path, old: Option<&Metadata>) -> Result<()> {
+        // Look again: the encode may have taken hours. Somebody may have moved a
+        // file there, even an input, of which that is then the only copy.
+        let now = self.check_output()?;
+        let state = |file: &Metadata| (file.len(), file.modified().ok());
+        ensure!(
+            now.is_none() || now.as_ref().map(state) == old.map(state),
+            "{output} is not the file that was there when the run started, or that has changed",
+            output = self.output_path.display()
+        );
+        if let Some(old) = now {
             copy_access(&self.output_path, &old, finished)
                 .context("Failed to copy the permissions of the old output")?;
         }
@@ -938,6 +994,7 @@ impl VideoProcessor {
                             format!("Missing picture duration for {path}", path = path.display())
                         })?;
                         Ok(StitchAudio {
+                            track: 0,
                             offset: clip.has_audio.then(|| clip.audio_offset()),
                             duration: (duration * fps).round().max(1.0) / fps,
                         })
@@ -1197,8 +1254,10 @@ impl VideoProcessor {
         let mut infos: Vec<_> = probes.iter().map(|clip| clip.info.clone()).collect();
         // Not when the picture is finished: a clip that is gone by then has not
         // lost its sound.
-        for (path, info) in self.inputs.iter().zip(&mut infos) {
-            check_sound(path, info)?;
+        let mut tracks = Vec::new();
+        for ((path, info), clip) in self.inputs.iter().zip(&mut infos).zip(probes) {
+            let count = if probes.len() > 1 { 1 } else { usize::MAX };
+            tracks = check_sound(path, info, clip.sound_tracks.min(count))?;
         }
         let stitch = (infos.len() > 1).then(|| {
             let size = common_dimensions(&infos, self.auto_rotate);
@@ -1250,6 +1309,12 @@ impl VideoProcessor {
                 RETRY_ATTEMPTS,
                 progress,
             )?;
+            // They can be large, and the next clip needs room for its own.
+            for used in [graded, trf] {
+                if let Err(e) = std::fs::remove_file(&used) {
+                    log::debug!("Could not remove {used}: {e}", used = used.display());
+                }
+            }
             segments.push(stabilized);
         }
         if stitch.is_some() {
@@ -1260,12 +1325,14 @@ impl VideoProcessor {
             infos,
             streams,
             segments,
+            tracks,
             temp: tmp,
         })
     }
 
     /// Replace the finished `picture` with one that has the sound of the clips.
-    /// It stays silent, with a warning, only if the sound is to blame.
+    /// It stays silent, with a warning, only if the sound is to blame. If a single
+    /// clip has more tracks, it first gets a chance with one of them.
     fn add_stabilized_sound(
         &self,
         parts: StabilizedParts,
@@ -1276,6 +1343,7 @@ impl VideoProcessor {
             mut infos,
             streams,
             segments,
+            tracks,
             temp,
         } = parts;
         let silent = |reason: &str| {
@@ -1287,7 +1355,7 @@ impl VideoProcessor {
         }
         log::info!("Adding the sound");
         let progress = bar.step("Adding sound");
-        let mut clips = Vec::with_capacity(infos.len());
+        let mut sounds = Vec::with_capacity(infos.len());
         let parts = self
             .inputs
             .iter()
@@ -1304,11 +1372,22 @@ impl VideoProcessor {
             if duration <= 0.0 {
                 return silent("the output format has no timing for sound to follow");
             }
-            let sound = StitchAudio {
+            sounds.push(StitchAudio {
+                track: 0,
                 offset: info.has_audio.then(|| info.audio_offset()),
                 duration,
-            };
-            clips.push((path.as_path(), sound));
+            });
+        }
+        if let ([clip], [sound]) = (&infos[..], &sounds[..]) {
+            let start = clip.video_start.unwrap_or(0.0);
+            sounds = tracks
+                .iter()
+                .map(|&(track, sound_start)| StitchAudio {
+                    track,
+                    offset: Some(sound_start - start),
+                    duration: sound.duration,
+                })
+                .collect();
         }
         // The picture is needed twice now. Make room for it.
         drop(temp);
@@ -1322,33 +1401,77 @@ impl VideoProcessor {
             Some(_) => 0.0,
             None => start_of_picture(picture, &map_film("v"))?,
         };
-        let sound = AddedSound {
+        let mut sound = AddedSound {
             picture,
             // The sound of a single clip may be longer than its picture.
             length: match &infos[..] {
                 [clip] => clip.duration,
-                _ => clips.iter().map(|(_, clip)| clip.duration).sum(),
+                _ => sounds.iter().map(|sound| sound.duration).sum(),
             },
-            clips,
+            clips: self.inputs.iter().map(PathBuf::as_path).collect(),
+            sounds,
             speed: self.speed_multiplier,
             delay,
         };
-        if let Err(e) = sound.add(&with_sound, progress) {
+        loop {
+            let reason = match sound.add(&with_sound, progress.clone()) {
+                Ok(()) if count_packets(&with_sound)? == count_packets(picture)? => {
+                    std::fs::rename(&with_sound, picture)?;
+                    return Ok(());
+                }
+                // Some formats end the picture with the sound.
+                Ok(()) => "with sound, the picture did not stay complete".to_string(),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&with_sound);
+                    ensure_not_interrupted()?;
+                    if !sound.is_to_blame(&e, &with_sound) {
+                        return Err(e);
+                    }
+                    format!("{e:#}")
+                }
+            };
             let _ = std::fs::remove_file(&with_sound);
-            ensure_not_interrupted()?;
-            if sound.is_to_blame(&e, &with_sound) {
-                return silent(&format!("{e:#}"));
+            let count = sound.sounds.len();
+            if self.inputs.len() > 1 || count < 2 {
+                return silent(&reason);
             }
-            return Err(e);
+            let track = sound.sounds[0].track + 1;
+            log::warn!("Only sound track {track} is kept, not all {count}: {reason}");
+            sound.sounds.truncate(1);
         }
-        // Some formats end the picture with the sound.
-        if count_packets(&with_sound)? != count_packets(picture)? {
-            let _ = std::fs::remove_file(&with_sound);
-            return silent("with sound, the picture did not stay complete");
-        }
-        std::fs::rename(&with_sound, picture)?;
-        Ok(())
     }
+}
+
+/// Have the system write a finished video to the disk itself. Else a loss of power
+/// soon after could leave an empty file in the place of the old output.
+fn store(finished: &Path) -> Result<()> {
+    // Windows wants the right to write for this.
+    let file = OpenOptions::new().write(true).open(finished);
+    match file.and_then(|file| file.sync_all()) {
+        Err(e) if !cannot_sync(&e) => {
+            Err(e).context("The system could not write the finished video to the disk")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `error` says that the file system has no such function. Some network
+/// and user space ones do not.
+fn cannot_sync(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        use libc::{EINVAL, ENOSYS, ENOTSUP, ENOTTY, EOPNOTSUPP};
+        // The last two are the same on Linux, but not on macOS.
+        let codes = [EINVAL, ENOSYS, ENOTTY, ENOTSUP, EOPNOTSUPP];
+        error
+            .raw_os_error()
+            .is_some_and(|code| codes.contains(&code))
+    }
+    #[cfg(not(unix))]
+    matches!(
+        error.kind(),
+        ErrorKind::Unsupported | ErrorKind::InvalidInput
+    )
 }
 
 fn start_of_picture(path: &Path, stream: &[String]) -> Result<f64> {
@@ -1356,28 +1479,35 @@ fn start_of_picture(path: &Path, stream: &[String]) -> Result<f64> {
         .with_context(|| format!("Cannot use the picture of {path}", path = path.display()))
 }
 
-/// Find out when the sound of a clip starts. A clip whose sound cannot be used
-/// becomes silent, with a warning.
-fn check_sound(path: &Path, info: &mut VideoInfo) -> Result<()> {
-    if !info.has_audio {
-        return Ok(());
-    }
-    match first_sound(path) {
-        Ok(sound) => info.audio_start = Some(sound),
-        Err(e) => {
-            ensure_not_interrupted()?;
-            if is_no_verdict(&e) {
+/// Find out which of the first `count` sound tracks of a clip can be used, and when
+/// each starts. The others are left out, with a warning.
+fn check_sound(path: &Path, info: &mut VideoInfo, count: usize) -> Result<Vec<(usize, f64)>> {
+    let mut usable = Vec::new();
+    for track in 0..count {
+        match first_sound(path, track) {
+            Ok(start) => usable.push((track, start)),
+            Err(e) => {
+                ensure_not_interrupted()?;
                 let path = path.display();
-                return Err(e.context(format!("Could not check the sound of {path}")));
+                if is_no_verdict(&e) {
+                    return Err(e.context(format!("Could not check the sound of {path}")));
+                }
+                if count == 1 {
+                    log::warn!("Cannot use the sound of {path}, which will be silent: {e:#}");
+                } else {
+                    log::warn!(
+                        "Cannot use sound track {number} of {path}, which is left out: {e:#}",
+                        number = track + 1
+                    );
+                }
             }
-            log::warn!(
-                "Cannot use the sound of {path}, which will be silent: {e:#}",
-                path = path.display()
-            );
-            info.has_audio = false;
         }
     }
-    Ok(())
+    info.has_audio = !usable.is_empty();
+    if let Some(&(_, start)) = usable.first() {
+        info.audio_start = Some(start);
+    }
+    Ok(usable)
 }
 
 /// Number of attempts for each stabilization ffmpeg pass before giving up.
@@ -1720,6 +1850,8 @@ mod tests {
             film: "0".to_string(),
             base_rate: Some("60/1".to_string()),
             average_rate: None,
+            sound_tracks: 0,
+            is_simple: true,
         }
     }
 

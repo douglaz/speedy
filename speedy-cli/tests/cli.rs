@@ -497,6 +497,63 @@ fn a_finished_video_that_cannot_be_moved_is_kept() -> Result<()> {
     Ok(())
 }
 
+/// Somebody moves a file to the output path during the encode. It is not replaced,
+/// least of all if it is an input, of which that is now the only copy.
+#[cfg(unix)]
+#[test]
+fn a_file_that_gets_in_the_way_during_a_run_is_not_replaced() -> Result<()> {
+    for (old, change) in [
+        (Some("old"), "mv a.mp4 out.mp4"),
+        // As a move from another drive does it.
+        (Some("old"), "cp -p a.mp4 out.mp4; rm a.mp4"),
+        (None, "mv a.mp4 out.mp4"),
+    ] {
+        let clips = clips()?;
+        let dir = clips.path();
+        let source = std::fs::read(dir.join("a.mp4"))?;
+        if let Some(old) = old {
+            std::fs::write(dir.join("out.mp4"), old)?;
+        }
+        let path = std::env::var("PATH")?;
+        let hook = format!(
+            "case \"$1 $last\" in '-y '*/out.mp4) PATH='{path}' ffmpeg \"$@\" || exit; PATH='{path}'; {change}; exit;; esac"
+        );
+        let run = hooked(dir, &hook)?
+            .args(["-i", "a.mp4", "-o", "out.mp4"])
+            .output()?;
+        let log = stderr(&run);
+        assert!(!run.status.success(), "{change}: {log}");
+        assert!(log.contains("is not the file"), "{change}: {log}");
+        assert_eq!(std::fs::read(dir.join("out.mp4"))?, source, "{change}");
+        let kept = names(dir)?;
+        let kept = kept.iter().find(|name| name.starts_with(".speedy-tmp-"));
+        let kept = dir.join(kept.context("not kept")?).join("out.mp4");
+        assert_eq!(speedy_core::get_video_info(kept)?.width, 128);
+    }
+    Ok(())
+}
+
+/// Else a folder of long clips needs several times its size.
+#[cfg(unix)]
+#[test]
+fn intermediate_files_go_as_soon_as_their_clip_is_stable() -> Result<()> {
+    let dir = clips()?;
+    let dir = dir.path();
+    let tmp = dir.join("tmp");
+    std::fs::create_dir(&tmp)?;
+    let hook = r#"case "$last" in
+        */graded_1.mkv) [ -e seen ] || (cd "${last%/*}" && echo *) >seen;;
+    esac"#;
+    let run = hooked(dir, hook)?
+        .env("TMPDIR", &tmp)
+        .args(["-i", "a.mp4", "b.mp4", "-o", "out.mp4", "--stabilize"])
+        .output()?;
+    assert!(run.status.success(), "{log}", log = stderr(&run));
+    let seen = std::fs::read_to_string(dir.join("seen"))?;
+    assert_eq!(seen.trim(), "stab_0.mkv");
+    Ok(())
+}
+
 /// A new file gets our main group, whose members the old one may shut out.
 #[cfg(unix)]
 #[test]
@@ -599,11 +656,13 @@ fn a_stopped_ffmpeg_says_nothing_about_the_sound() -> Result<()> {
     let check = r#"case "$*" in *0:a:0*framecrc*) kill -TERM $$;; esac"#;
     let memory = r#"case "$*" in *0:a:0*framecrc*) exit 244;; esac"#;
     let write = r#"case "$last $*" in
-        */NUL.mp4\ *'[a]'*) echo 'no such luck' >&2; exit 1;;
+        */NUL.mp4\ *'[a'*) echo 'no such luck' >&2; exit 1;;
         */NUL.mp4\ *) ;;
-        *.mp4\ *'[a]'*) exit 255;;
+        *.mp4\ *'[a'*) exit 255;;
     esac"#;
-    for hook in [check, memory, write] {
+    // Or the user has no more room on the disk (Linux).
+    let quota = write.replace("255", "134");
+    for hook in [check, memory, write, &quota] {
         for args in [&["a.mp4", "--stabilize"][..], &["a.mp4", "b.mp4"]] {
             let dir = clips()?;
             let dir = dir.path();

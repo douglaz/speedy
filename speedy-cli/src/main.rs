@@ -490,7 +490,8 @@ fn with_rec709_hint(error: anyhow::Error, hdr_defaulted: bool) -> anyhow::Error 
 
 /// Expand the given paths into an ordered list of input files. Directories are
 /// replaced by their video files sorted by name, without the unfinished outputs
-/// of killed runs; regular paths are kept as-is.
+/// of killed runs and the `._*` files that macOS puts next to others on some
+/// drives; regular paths are kept as-is.
 fn resolve_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in paths {
@@ -504,11 +505,24 @@ fn resolve_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 "Input {path} is the temporary directory of an unfinished run; name the video in it to use it anyway",
                 path = path.display()
             );
-            let mut dir_files: Vec<PathBuf> = std::fs::read_dir(path)
-                .with_context(|| format!("Failed to read directory: {}", path.display()))?
-                .filter_map(|entry| entry.ok().map(|e| e.path()))
-                .filter(|p| is_video_file(p) && !is_output_temp(p))
-                .collect();
+            let unreadable = || format!("Failed to read directory: {}", path.display());
+            let mut dir_files = Vec::new();
+            for entry in std::fs::read_dir(path).with_context(unreadable)? {
+                let entry = entry.with_context(unreadable)?;
+                let file = entry.path();
+                if !is_video_file(&file)
+                    || is_output_temp(&file)
+                    || entry.file_name().as_encoded_bytes().starts_with(b"._")
+                {
+                    continue;
+                }
+                // A clip must not be missing from a stitch without a word.
+                let data = std::fs::metadata(&file)
+                    .with_context(|| format!("Cannot use {file}", file = file.display()))?;
+                if !data.is_dir() {
+                    dir_files.push(file);
+                }
+            }
             dir_files.sort();
             if dir_files.is_empty() {
                 anyhow::bail!("No video files found in directory: {}", path.display());
@@ -1672,21 +1686,34 @@ mod tests {
 
     #[test]
     fn resolve_inputs_expands_directory_sorted_video_only() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("speedy_resolve_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        for name in ["clip_b.mp4", "clip_a.mp4", "telemetry.srt", "proxy.LRF"] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().to_path_buf();
+        for name in [
+            "clip_b.mp4",
+            "clip_a.mp4",
+            "telemetry.srt",
+            "proxy.LRF",
+            // macOS keeps what else belongs to clip_a.mp4 there.
+            "._clip_a.mp4",
+        ] {
             std::fs::write(dir.join(name), b"")?;
         }
+        std::fs::create_dir(dir.join("folder.mp4"))?;
 
-        let resolved = resolve_inputs(std::slice::from_ref(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let names: Vec<String> = resolved?
+        let names: Vec<String> = resolve_inputs(std::slice::from_ref(&dir))?
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
         // Non-video files excluded; videos returned sorted by name.
         assert_eq!(names, vec!["clip_a.mp4", "clip_b.mp4"]);
+
+        // The clip that this link stands for is missing.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("gone", dir.join("clip_c.mp4"))?;
+            let error = resolve_inputs(&[dir]).expect_err("a clip is missing");
+            assert!(error.to_string().contains("clip_c.mp4"), "{error:#}");
+        }
         Ok(())
     }
 }
