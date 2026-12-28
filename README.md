@@ -131,6 +131,8 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   sound to a stabilized one; it says where it is.
 - `--bitrate` replaces the constant quality of the preset or the default. ProRes
   takes neither flag.
+- A folder as input means the videos directly in it, without the `._*` files that
+  macOS leaves on some drives.
 - Clips of different size or orientation are scaled and padded to one frame.
 - Stabilization works in 8 bits, and on each clip on its own, so the smoothing
   never crosses a cut. For 10-bit H.265 from a preset that stabilizes, add
