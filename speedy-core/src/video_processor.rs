@@ -1298,6 +1298,12 @@ impl VideoProcessor {
                 RETRY_ATTEMPTS,
                 progress,
             )?;
+            // They can be large, and the next clip needs room for its own.
+            for used in [graded, trf] {
+                if let Err(e) = std::fs::remove_file(&used) {
+                    log::debug!("Could not remove {used}: {e}", used = used.display());
+                }
+            }
             segments.push(stabilized);
         }
         if stitch.is_some() {

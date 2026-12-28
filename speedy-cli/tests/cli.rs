@@ -497,6 +497,27 @@ fn a_finished_video_that_cannot_be_moved_is_kept() -> Result<()> {
     Ok(())
 }
 
+/// Else a folder of long clips needs several times its size.
+#[cfg(unix)]
+#[test]
+fn intermediate_files_go_as_soon_as_their_clip_is_stable() -> Result<()> {
+    let dir = clips()?;
+    let dir = dir.path();
+    let tmp = dir.join("tmp");
+    std::fs::create_dir(&tmp)?;
+    let hook = r#"case "$last" in
+        */graded_1.mkv) [ -e seen ] || (cd "${last%/*}" && echo *) >seen;;
+    esac"#;
+    let run = hooked(dir, hook)?
+        .env("TMPDIR", &tmp)
+        .args(["-i", "a.mp4", "b.mp4", "-o", "out.mp4", "--stabilize"])
+        .output()?;
+    assert!(run.status.success(), "{log}", log = stderr(&run));
+    let seen = std::fs::read_to_string(dir.join("seen"))?;
+    assert_eq!(seen.trim(), "stab_0.mkv");
+    Ok(())
+}
+
 /// A new file gets our main group, whose members the old one may shut out.
 #[cfg(unix)]
 #[test]
