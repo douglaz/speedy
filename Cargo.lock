@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "speedy-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "speedy-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "clap",

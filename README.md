@@ -100,7 +100,7 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
 
 | Area | Options |
 | --- | --- |
-| Speed | `--speed`, `--output-fps` (default: source frame rate) |
+| Speed | `--speed`, and with it `--output-fps` (default: source frame rate) |
 | Source color | `--input-color` or `--profile`: `standard`, `dji-dlog`, `dji-dlog-m`, `s-log`, `c-log`, `v-log`, `f-log` |
 | Output color | `--output-color rec709` or `hlg` |
 | Grading | `--lut`, `--contrast`, `--saturation`, `--dehaze`; HDR only: `--exposure`, `--lut-space` |
@@ -123,12 +123,12 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   133 ms at 0.25x. It blurs: the slower, the softer each sound starts and ends.
 - Stabilized output keeps its sound, from the first picture on. If the sound
   cannot be used, or the output format cannot hold it, the video is silent, with
-  a warning. There is no option for a silent file, but
-  `ffmpeg -i out.mp4 -c copy -an silent.mp4` makes one.
+  a warning. For a silent file, run `ffmpeg -i out.mp4 -c copy -an silent.mp4`.
 - The output has to be a regular file: links, devices and playlists (`.m3u8`,
   `.mpd`) are refused. The video is first written inside a private
   `.speedy-tmp-*` directory next to it. A killed run leaves that behind, for you
-  to delete. So does a run that cannot move the video out; it says where it is.
+  to delete. So does a run that cannot move the video out, or cannot add the
+  sound to a stabilized one; it says where it is.
 - `--bitrate` replaces the constant quality of the preset or the default. ProRes
   takes neither flag.
 - Clips of different size or orientation are scaled and padded to one frame.
