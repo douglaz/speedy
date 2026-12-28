@@ -38,7 +38,8 @@ fn entries(dir: &Path, entries: &str, file: &str) -> Result<String> {
     let line = format!("-v error -of default=nw=1 -show_entries {entries} {file}");
     let (done, found) = run(dir, "ffprobe", &line)?;
     ensure!(done, "ffprobe {line}: {found}");
-    Ok(found)
+    // Windows adds some to the ends of the lines.
+    Ok(found.replace('\r', ""))
 }
 
 /// `a.mp4` and `a.mkv`, 8 seconds of picture and sound.
@@ -238,7 +239,7 @@ fn assert_tags(routes: &[&str]) -> Result<()> {
         assert!(done, "{route}: {log}");
         let found = entries(dir, "format_tags:stream=codec_tag_string", "out.mp4")?;
         let date = "creation_time=2021-05-04T03:02:01";
-        for wanted in [date, "camera=Tester2021", "comment=one\r\ntwo=2", "=hvc1"] {
+        for wanted in [date, "camera=Tester2021", "comment=one\ntwo=2", "=hvc1"] {
             assert!(found.contains(wanted), "{route}, {wanted}: {found}");
         }
     }
