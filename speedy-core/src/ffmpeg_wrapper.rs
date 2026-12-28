@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +64,9 @@ pub(crate) fn capture(command: &mut Command) -> Result<Output> {
 /// its messages.
 pub(crate) const PROGRESS: [&str; 3] = ["-nostats", "-progress", "pipe:1"];
 
+/// Makes it an error if nothing at all is left to write.
+const NOT_EMPTY: [&str; 2] = ["-abort_on", "empty_output"];
+
 /// What the callback of [`follow`] is worked out from.
 enum Event {
     /// The length of an input, in seconds. NaN if it is unknown.
@@ -93,6 +97,9 @@ pub(crate) fn follow(
     let mut child = Running(command.spawn().context("Failed to spawn FFmpeg process")?);
     let stdout = child.0.stdout.take().context("No standard output")?;
     let stderr = child.0.stderr.take().context("No standard error")?;
+    let args: Vec<_> = command.get_args().collect();
+    let names = args.windows(2).filter(|pair| pair[0] == "-i");
+    let names: Vec<_> = names.map(|pair| pair[1].to_owned()).collect();
 
     // Sending fails only once the callback has panicked, which stops nothing.
     let (events, received) = mpsc::channel();
@@ -105,8 +112,10 @@ pub(crate) fn follow(
     let noted = incomplete.clone();
     let messages = read_messages(stderr, move |line| {
         // Older ones, such as 5.1, can end with 0 all the same if the disk is full.
+        // All of them do if an input cannot be read to its end.
         if line.starts_with(b"Error writing trailer of ")
             || line.starts_with(b"Error closing file ")
+            || is_read_error(line, &names)
         {
             let _ = noted.set(String::from_utf8_lossy(line).trim_end().to_string());
         }
@@ -170,7 +179,8 @@ pub(crate) fn follow(
 struct Failed {
     status: ExitStatus,
     last: String,
-    /// Whether it said that it could not write the end of the output.
+    /// Whether it said that it could not write the end of the output, or not read
+    /// that of an input.
     incomplete: bool,
 }
 
@@ -274,6 +284,16 @@ fn report(events: &mpsc::Receiver<Event>, length: Length, callback: impl Fn(f64,
             callback(0.0, format!("Processing: {time:.1} s done"));
         }
     }
+}
+
+/// Whether FFmpeg says that it gave up on an input in the middle, because of the disk
+/// or the network. Before 6.1 the line begins with the name of the input.
+fn is_read_error(line: &[u8], inputs: &[OsString]) -> bool {
+    let line = String::from_utf8_lossy(line);
+    let line = line.trim_end();
+    let name = line.strip_suffix(": Input/output error");
+    line.starts_with("[in#") && line.contains("] Error during demuxing: ")
+        || name.is_some_and(|name| inputs.iter().any(|input| input.to_string_lossy() == name))
 }
 
 /// The length in a line such as `  Duration: 00:01:02.50, start: 0.000000, ...`,
@@ -562,11 +582,7 @@ impl AddedSound<'_> {
                 }
             }
         }
-        // Without a word on chapters, those of the clips would be used.
-        command.args(["-c:v", "copy", "-map_chapters", "0"]);
-        if is_mp4_family(output) {
-            command.args(["-movflags", "+faststart"]);
-        }
+        command.args(["-c:v", "copy"]).args(metadata_of(0, output));
         // Audio encoders start a little before zero. In these formats FFmpeg would
         // move the picture to make up for that.
         if has_extension(output, &["mkv", "webm", "avi", "wmv", "asf"]) {
@@ -606,6 +622,73 @@ impl AddedSound<'_> {
         let track =
             |(output, source)| format!("{source}{filters},asetpts=PTS+{delay}/TB[a{output}]");
         Ok(sources.into_iter().enumerate().map(track).collect())
+    }
+}
+
+/// The metadata of a file in the text form that FFmpeg reads. What FFmpeg writes in
+/// that form loses the lines after a carriage return.
+fn metadata_text(tags: &Value) -> String {
+    let mut text = ";FFMETADATA1\n".to_string();
+    let tags = tags.as_object().into_iter().flatten();
+    for (key, value) in tags.filter_map(|(key, value)| Some((key, value.as_str()?))) {
+        for (part, end) in [(key.as_str(), '='), (value, '\n')] {
+            for c in part.chars() {
+                if matches!(c, '=' | ';' | '#' | '[' | '\\' | '\n' | '\r') {
+                    text.push('\\');
+                }
+                text.push(c);
+            }
+            text.push(end);
+        }
+        // FFmpeg would take the next line for a part of this one.
+        if value.ends_with('\\') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// Whether an MP4 is written in fragments. The times in those are not on the same
+/// line as the lengths that `ffprobe` gives.
+fn is_fragmented(path: &Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut head = [0; 8];
+    // The parts of a file, each with its size and its name.
+    while file.read_exact(&mut head).is_ok() {
+        let [a, b, c, d, name @ ..] = head;
+        if &name == b"moof" {
+            return Ok(true);
+        }
+        let rest = match u32::from_be_bytes([a, b, c, d]) {
+            0 => break,
+            1 => {
+                file.read_exact(&mut head)?;
+                u64::from_be_bytes(head).saturating_sub(16)
+            }
+            size => u64::from(size).saturating_sub(8),
+        };
+        file.seek(SeekFrom::Current(rest.try_into().unwrap_or(i64::MAX)))?;
+    }
+    Ok(false)
+}
+
+/// Options that give `output` the metadata of an input, but the chapters of the first
+/// one: without a word on them, those of a clip would be used, whatever the speed.
+pub(crate) fn metadata_of(input: usize, output: &Path) -> Vec<String> {
+    let input = input.to_string();
+    let mut options = vec!["-map_metadata", &input, "-map_chapters", "0"];
+    if is_mp4_family(output) {
+        options.extend(["-movflags", "use_metadata_tags+faststart"]);
+    }
+    options.into_iter().map(String::from).collect()
+}
+
+/// Options that give HEVC in an MP4 or MOV the tag that Apple's players ask for.
+pub(crate) fn hevc_tag(output: &Path) -> &'static [&'static str] {
+    if is_mp4_family(output) {
+        &["-tag:v", "hvc1"]
+    } else {
+        &[]
     }
 }
 
@@ -707,6 +790,8 @@ pub struct FFmpegCommand {
     no_autorotate: bool,
     /// The film in each input (see [`Probe::film`]). Empty: the first picture.
     films: Vec<String>,
+    /// Metadata for the output, in the form of [`Probe::metadata`].
+    metadata: Option<PathBuf>,
     /// How many sound tracks of a single input to keep, from the first on. 0 leaves
     /// that to FFmpeg, but takes only the first one if there are filters for it.
     sound_tracks: usize,
@@ -744,6 +829,7 @@ impl FFmpegCommand {
             working_dir: None,
             no_autorotate: false,
             films: Vec::new(),
+            metadata: None,
             sound_tracks: 0,
         }
     }
@@ -973,6 +1059,9 @@ impl FFmpegCommand {
             // shortest exact form, never rounded: 1/6 as 0.1667 stretches the
             // timeline enough to skip a frame every ~5000.
             self.video_filters.push(format!("setpts=PTS/{multiplier}"));
+            // FFmpeg would copy the chapters with their old times.
+            self.metadata_args
+                .extend(["-map_chapters", "-1"].map(String::from));
 
             // Resample the retimed stream to a sane frame rate so the output fps
             // does not scale with the speed multiplier. Placed right after
@@ -1165,6 +1254,14 @@ impl FFmpegCommand {
         self
     }
 
+    /// Take the metadata from a file with a [`Probe::metadata`].
+    pub(crate) fn metadata(mut self, file: &Path) -> Self {
+        let input = self.inputs.len();
+        self.metadata = Some(absolutize(file));
+        self.metadata_args.extend(metadata_of(input, &self.output));
+        self
+    }
+
     /// Preserve metadata. `-movflags use_metadata_tags` is MP4/MOV-specific, so
     /// it's only added for those containers (it errors/warns on MKV/WebM/etc.).
     pub fn preserve_metadata(mut self) -> Self {
@@ -1236,6 +1333,9 @@ impl FFmpegCommand {
                 cmd.arg("-noautorotate");
             }
             cmd.arg("-i").arg(input);
+        }
+        if let Some(file) = &self.metadata {
+            cmd.args(["-f", "ffmetadata", "-i"]).arg(file);
         }
 
         let video_chain = self.video_filters.join(",");
@@ -1369,6 +1469,9 @@ impl FFmpegCommand {
             if codec == "libx265" {
                 cmd.args(["-flags", "+cgop"]);
             }
+            if codec.contains("x265") || codec.contains("hevc") {
+                cmd.args(hevc_tag(&self.output));
+            }
         }
 
         // Audio codec
@@ -1488,7 +1591,7 @@ impl FFmpegCommand {
     where
         F: Fn(f64, String) + Send + 'static,
     {
-        let mut cmd = self.command(&PROGRESS);
+        let mut cmd = self.command(&[&PROGRESS[..], &NOT_EMPTY].concat());
         log::info!("Executing FFmpeg command: {cmd:?}");
         let length = match self.total_duration {
             Some(total) if total > 0.0 => Length::Seconds(total),
@@ -1560,9 +1663,57 @@ pub(crate) struct Probe {
     /// Its average rate (`avg_frame_rate`).
     pub average_rate: Option<String>,
     pub sound_tracks: usize,
+    pub is_hevc: bool,
+    /// The global metadata, for files that are made of the clip: an intermediate one
+    /// loses some, such as the recording date.
+    pub metadata: String,
+    /// The tracks that can be used, and where the head of the file says that each of
+    /// them ends. `None` is the whole file. Empty if the format does not say.
+    pub ends: Vec<(Option<String>, f64)>,
     /// Whether there is one picture, and nothing that FFmpeg would keep besides it
     /// and sound, such as subtitles.
     pub is_simple: bool,
+}
+
+impl Probe {
+    /// Fail if the end of this clip is missing, for example because it was not copied
+    /// to the end. FFmpeg would take what is there, and call that a success.
+    pub(crate) fn ensure_whole(&self, path: &Path) -> Result<()> {
+        /// Seconds. The last packet may be a little off.
+        const TOLERANCE: f64 = 1.0;
+        for (stream, end) in &self.ends {
+            // Up to 5.1, `ffprobe` reads nothing if the interval has no end.
+            let interval = format!("{}%{}", (end - 5.0).max(0.0), end + 1000.0);
+            let mut command = tool("ffprobe");
+            command.args(["-v", "error", "-of", "csv=p=0"]);
+            command.args(["-show_entries", "packet=pts_time,duration_time"]);
+            command.args(["-read_intervals", &interval]);
+            if let Some(stream) = stream {
+                command.args(["-select_streams", stream]);
+            }
+            let output = capture(command.arg(absolutize(path)))?;
+            let messages = String::from_utf8_lossy(&output.stderr);
+            log::debug!("The end of {path}: {messages}", path = path.display());
+            let found = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| packet_span(line, 0.0))
+                .fold(0.0, |found: f64, (_, end)| found.max(end));
+            // In a Matroska file the last picture can stand still for long without a
+            // word on it, but FFmpeg always notices if such a file is cut.
+            let is_cut = messages.contains("] File ended prematurely")
+                || messages.contains(": partial file")
+                || output.status.success()
+                    && stream.is_some()
+                    && found < end - TOLERANCE
+                    && !is_fragmented(path).unwrap_or(false);
+            ensure!(
+                !is_cut,
+                "The end of {path} is missing: it should last {end:.1} s. Was it copied completely? To use what is there, first make a new file of it, with: ffmpeg -i CLIP -c copy NEW_CLIP",
+                path = path.display()
+            );
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn probe(path: &Path) -> Result<Probe> {
@@ -1574,13 +1725,30 @@ pub(crate) fn probe(path: &Path) -> Result<Probe> {
     let tag = |key| film.and_then(|s| Some(s[key].as_str()?.to_string()));
     let rate = |key| tag(key).filter(|rate| rate_value(rate).is_some());
     let base_rate = rate("r_frame_rate");
+    let format = &json["format"];
+    let format_name = format["format_name"].as_str().unwrap_or_default();
+    let end = |part: &Value| {
+        let start = seconds(&part["start_time"]).unwrap_or(0.0);
+        Some(start + stream_duration(part)?)
+    };
+    let ends = if format_name.contains("mp4") {
+        streams(&json, "video")
+            .filter(|stream| stream["disposition"]["attached_pic"] != 1)
+            .chain(streams(&json, "audio"))
+            .filter_map(|stream| Some((Some(stream["index"].to_string()), end(stream)?)))
+            .collect()
+    } else if format_name.contains("matroska") {
+        end(format).map(|end| (None, end)).into_iter().collect()
+    } else {
+        Vec::new()
+    };
     let rotation = film
         .and_then(|s| s["side_data_list"].as_array())
         .and_then(|list| list.iter().find_map(|data| data["rotation"].as_i64()));
 
     Ok(Probe {
         info: VideoInfo {
-            duration: seconds(&json["format"]["duration"]).unwrap_or(0.0),
+            duration: seconds(&format["duration"]).unwrap_or(0.0),
             width: size("width").unwrap_or(0),
             height: size("height").unwrap_or(0),
             fps: base_rate.as_deref().and_then(rate_value).unwrap_or(0.0),
@@ -1599,6 +1767,9 @@ pub(crate) fn probe(path: &Path) -> Result<Probe> {
         base_rate,
         average_rate: rate("avg_frame_rate"),
         sound_tracks: streams(&json, "audio").count(),
+        is_hevc: film.is_some_and(|s| s["codec_name"] == "hevc"),
+        metadata: metadata_text(&format["tags"]),
+        ends,
         is_simple: streams(&json, "video").count() == 1
             && streams(&json, "subtitle").next().is_none(),
     })
@@ -1739,14 +1910,10 @@ pub(crate) fn video_span_from_packets(
     })?;
     let (first, end) = String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(',').map(str::parse::<f64>);
-            let pts = fields.next()?.ok()?;
-            Some((pts, fields.next()?.unwrap_or(frame_duration)))
-        })
+        .filter_map(|line| packet_span(line, frame_duration))
         .fold(
             (f64::INFINITY, f64::NEG_INFINITY),
-            |(first, end), (pts, duration)| (first.min(pts), end.max(pts + duration)),
+            |(first, last), (start, end)| (first.min(start), last.max(end)),
         );
     let duration = end - first;
     ensure!(
@@ -1755,6 +1922,14 @@ pub(crate) fn video_span_from_packets(
         path = path.display()
     );
     Ok((first, duration))
+}
+
+/// Start and end of a packet from a line with its time and its length, which
+/// can be missing.
+fn packet_span(line: &str, usual_length: f64) -> Option<(f64, f64)> {
+    let mut fields = line.split(',').map(str::parse::<f64>);
+    let start = fields.next()?.ok()?;
+    Some((start, start + fields.next()?.unwrap_or(usual_length)))
 }
 
 #[derive(Debug, Clone)]

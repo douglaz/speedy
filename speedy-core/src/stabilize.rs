@@ -24,8 +24,8 @@ use std::process::Stdio;
 
 use crate::color::{filter_listing, listed};
 use crate::ffmpeg_wrapper::{
-    Length, PROGRESS, absolutize, count_packets, ensure_not_interrupted, follow, is_mp4_family,
-    map_film, may_recover, probe, tool,
+    Length, PROGRESS, absolutize, count_packets, ensure_not_interrupted, follow, hevc_tag,
+    is_mp4_family, map_film, may_recover, metadata_of, probe, tool,
 };
 use crate::{FFmpegCommand, RateControl};
 
@@ -214,14 +214,17 @@ pub fn transform(
     params: &VidstabParams,
     attempts: u32,
 ) -> Result<()> {
-    transform_with(input, output, trf, enc, params, attempts, |_, _| {})
+    transform_with(input, output, trf, None, enc, params, attempts, |_, _| {})
 }
 
-/// [`transform`] with a callback as that of [`FFmpegCommand::execute`].
+/// [`transform`] with a callback as that of [`FFmpegCommand::execute`], and the
+/// `metadata` of the clip that `input` was made of (see `Probe::metadata`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn transform_with(
     input: &Path,
     output: &Path,
     trf: &Path,
+    metadata: Option<&PathBuf>,
     enc: &EncodeOpts,
     params: &VidstabParams,
     attempts: u32,
@@ -266,6 +269,9 @@ pub(crate) fn transform_with(
         if let Some(threads) = enc.threads {
             cmd = cmd.threads(threads);
         }
+        if let Some(metadata) = metadata {
+            cmd = cmd.metadata(metadata);
+        }
         let ran = cmd.execute(progress.clone());
         let got = frame_count(&output_abs);
         ensure_not_interrupted()?;
@@ -300,14 +306,16 @@ pub(crate) fn transform_with(
 /// in that same per-run temp dir, so concurrent runs don't share it. The output
 /// is absolutized so the working-directory change can't redirect it.
 pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
-    concat_with(segments, output, 0.0, |_, _| {})
+    concat_with(segments, output, None, 0.0, |_, _| {})
 }
 
 /// [`concat`] with a callback as that of [`FFmpegCommand::execute`], for an
-/// output of `total` seconds, or 0 if that is unknown.
+/// output of `total` seconds, or 0 if that is unknown. With `metadata` (see
+/// `Probe::metadata`), the segments are ours: pictures of our own encoder.
 pub(crate) fn concat_with(
     segments: &[PathBuf],
     output: &Path,
+    metadata: Option<&Path>,
     total: f64,
     progress: impl Fn(f64, String) + Send + 'static,
 ) -> Result<()> {
@@ -332,20 +340,17 @@ pub(crate) fn concat_with(
     let mut cmd = tool("ffmpeg");
     cmd.current_dir(dir)
         .args(["-y", "-hide_banner", "-loglevel", "error"]);
-    cmd.args(PROGRESS).args([
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        "concat-list.txt",
-        "-c",
-        "copy",
-    ]);
-    // -movflags +faststart is MP4/MOV-only; skip it for other containers.
-    if is_mp4_family(&output_abs) {
-        cmd.args(["-movflags", "+faststart"]);
+    cmd.args(PROGRESS)
+        .args(["-f", "concat", "-safe", "0", "-i", "concat-list.txt"]);
+    if let Some(metadata) = metadata {
+        cmd.args(["-f", "ffmetadata", "-i"]);
+        cmd.arg(absolutize(metadata)).args(["-map", "0:v"]);
+        if probe(&absolutize(&segments[0]))?.is_hevc {
+            cmd.args(hevc_tag(&output_abs));
+        }
     }
+    cmd.args(["-c", "copy"]);
+    cmd.args(metadata_of(metadata.iter().count(), &output_abs));
     let joined = follow(cmd.arg(&output_abs), Length::Seconds(total), progress);
     if let Err(e) = std::fs::remove_file(&list) {
         log::debug!(

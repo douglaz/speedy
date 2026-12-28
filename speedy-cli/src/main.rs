@@ -670,6 +670,16 @@ mod tests {
         "/out/out.mp4",
     ];
 
+    const TAIL_MP4_SPEED: [&str; 7] = [
+        "-map_metadata",
+        "0",
+        "-movflags",
+        "use_metadata_tags",
+        "-map_chapters",
+        "-1",
+        "/out/out.mp4",
+    ];
+
     fn expect<'a>(head: &[&'a str], tail: &[&'a str]) -> Vec<&'a str> {
         with(head, tail)
     }
@@ -716,7 +726,7 @@ mod tests {
                     "-crf",
                     "23",
                 ],
-                &TAIL_MP4,
+                &TAIL_MP4_SPEED,
             ),
             false,
         )
@@ -856,7 +866,7 @@ mod tests {
                     "-crf",
                     "23",
                 ],
-                &TAIL_MP4,
+                &TAIL_MP4_SPEED,
             ),
             true,
         )
@@ -894,10 +904,12 @@ mod tests {
                     "yuv420p10le",
                     "-flags",
                     "+cgop",
+                    "-tag:v",
+                    "hvc1",
                     "-crf",
                     "23",
                 ],
-                &TAIL_MP4,
+                &TAIL_MP4_SPEED,
             ),
             true,
         )
@@ -951,6 +963,8 @@ mod tests {
                     "yuv420p10le",
                     "-flags",
                     "+cgop",
+                    "-tag:v",
+                    "hvc1",
                     "-crf",
                     "20",
                 ],
@@ -985,6 +999,8 @@ mod tests {
             "yuv420p10le",
             "-flags",
             "+cgop",
+            "-tag:v",
+            "hvc1",
             "-b:v",
             "8M",
             "-threads",
@@ -1325,6 +1341,8 @@ mod tests {
                 "yuv420p10le",
                 "-flags",
                 "+cgop",
+                "-tag:v",
+                "hvc1",
                 "-crf",
                 "18",
                 "-map_metadata",
