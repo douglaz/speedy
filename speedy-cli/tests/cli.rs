@@ -541,26 +541,83 @@ fn a_failed_or_interrupted_stabilized_run_leaves_the_output_alone() -> Result<()
     assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"], "out.mp4", &ENDS)
 }
 
-/// A failure would only make the video silent.
+/// Here a failure keeps the picture.
 #[cfg(unix)]
 #[test]
 fn an_interrupt_while_sound_is_added_leaves_the_output_alone() -> Result<()> {
     assert_unfinished_run_changes_nothing(&["a.mp4", "--stabilize"], "sound.mp4", &ENDS[1..2])
 }
 
+/// Not the sound is at fault here, so there is no silent video in the place of
+/// the old one. The picture took long to make, and is kept.
 #[cfg(unix)]
 #[test]
-fn a_picture_that_cannot_be_checked_is_not_replaced() -> Result<()> {
-    let dir = clips()?;
-    // The count of the frames fails as soon as there is a file with sound.
-    let hook = r#"case "$*" in *count_packets*) [ -e "${last%/*}/sound.mp4" ] && exit 1;; esac"#;
-    let run = hooked(dir.path(), hook)?
-        .args(["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])
-        .output()?;
-    let log = stderr(&run);
-    assert!(run.status.success(), "{log}");
-    assert!(log.contains("did not stay complete"), "{log}");
-    assert!(!speedy_core::get_video_info(dir.path().join("out.mp4"))?.has_audio);
+fn a_stabilized_picture_is_kept_apart_if_its_sound_cannot_be_added() -> Result<()> {
+    for (hook, message) in [
+        // As if the disk were full.
+        (
+            r#"case "$last" in */sound.mp4) echo 'no such luck' >&2; exit 1;; esac"#,
+            "no such luck",
+        ),
+        // The clip is gone once its picture is finished.
+        (
+            "[ -s .speedy-tmp-*/out.mp4 ] && [ -e a.mp4 ] && mv a.mp4 gone.mp4",
+            "Cannot use the picture of a.mp4",
+        ),
+        // The count of the frames fails as soon as there is a file with sound.
+        (
+            r#"case "$*" in *count_packets*) [ -e "${last%/*}/sound.mp4" ] && exit 1;; esac"#,
+            "ffprobe",
+        ),
+    ] {
+        let dir = clips()?;
+        let dir = dir.path();
+        std::fs::write(dir.join("out.mp4"), "old")?;
+        let run = hooked(dir, hook)?
+            .args(["-i", "a.mp4", "-o", "out.mp4", "--stabilize"])
+            .output()?;
+        let log = stderr(&run);
+        assert!(!run.status.success(), "{log}");
+        assert!(log.contains(message), "{log}");
+        assert_eq!(std::fs::read(dir.join("out.mp4"))?, b"old");
+        let names = names(dir)?;
+        let kept = names.iter().find(|name| name.starts_with(".speedy-tmp-"));
+        let kept = kept.with_context(|| format!("not kept: {log}"))?;
+        assert!(log.contains(kept.as_str()), "{log}");
+        let kept = speedy_core::get_video_info(dir.join(kept).join("out.mp4"))?;
+        assert_eq!((kept.width, kept.has_audio), (128, false));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stopped_ffmpeg_says_nothing_about_the_sound() -> Result<()> {
+    // It is stopped in the check of the sound, or has too little memory there, or
+    // it is stopped when it writes the video. Then the test of the sound fails,
+    // but that is not why.
+    let check = r#"case "$*" in *0:a:0*framecrc*) kill -TERM $$;; esac"#;
+    let memory = r#"case "$*" in *0:a:0*framecrc*) exit 244;; esac"#;
+    let write = r#"case "$last $*" in
+        */NUL.mp4\ *'[a]'*) echo 'no such luck' >&2; exit 1;;
+        */NUL.mp4\ *) ;;
+        *.mp4\ *'[a]'*) exit 255;;
+    esac"#;
+    for hook in [check, memory, write] {
+        for args in [&["a.mp4", "--stabilize"][..], &["a.mp4", "b.mp4"]] {
+            let dir = clips()?;
+            let dir = dir.path();
+            std::fs::write(dir.join("out.mp4"), "old")?;
+            let run = hooked(dir, hook)?
+                .args(["-o", "out.mp4", "-i"])
+                .args(args)
+                .output()?;
+            let log = stderr(&run);
+            assert!(!run.status.success(), "{log}");
+            assert!(log.contains("FFmpeg failed"), "{log}");
+            assert_eq!(std::fs::read(dir.join("out.mp4"))?, b"old");
+        }
+    }
     Ok(())
 }
 

@@ -146,7 +146,7 @@ pub(crate) fn follow(
     Ok(())
 }
 
-/// An FFmpeg that [`follow`] saw end without success.
+/// An FFmpeg that ended without success.
 #[derive(Debug)]
 struct Failed {
     status: ExitStatus,
@@ -161,6 +161,45 @@ impl std::fmt::Display for Failed {
 }
 
 impl std::error::Error for Failed {}
+
+/// Whether FFmpeg ended with an error that can be the fault of a file. A crash is
+/// none, nor is an error of the system, such as a full disk.
+fn is_reported(error: &anyhow::Error) -> bool {
+    let failed = error.downcast_ref::<Failed>();
+    let Some(code) = failed.and_then(|failed| failed.status.code()) else {
+        return false;
+    };
+    // FFmpeg ends with 255 or 123 if signals stop it, and Windows with 3 if it
+    // gives up. Else the code is that of the error, below zero. Unix keeps only
+    // the last byte.
+    let error_number = if cfg!(unix) {
+        256 - code
+    } else {
+        code.wrapping_neg()
+    };
+    // No such file, input or output error, try again (35 on macOS), out of
+    // memory, too many open files (2), file too large, no space left.
+    let of_system = [2, 5, 11, 35, 12, 23, 24, 27, 28].contains(&error_number);
+    !of_system && ![3, 123, 255].contains(&code) && !may_recover(error)
+}
+
+/// Whether `error` tells nothing about the file: FFmpeg did not run, or not to
+/// its end, or it failed because of the system.
+pub(crate) fn is_no_verdict(error: &anyhow::Error) -> bool {
+    error.is::<std::io::Error>() || (error.is::<Failed>() && !is_reported(error))
+}
+
+/// Fail with `reason` if the file can be at fault, and else with how it ended.
+fn ensure_success(output: &Output, reason: impl FnOnce() -> String) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let last = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let status = output.status;
+    let failed = anyhow::Error::from(Failed { status, last });
+    ensure!(!is_reported(&failed), reason());
+    Err(failed)
+}
 
 /// Whether `error` is a crash of FFmpeg, which another run may not have. What
 /// FFmpeg reports itself, such as an unknown filter, comes again.
@@ -439,61 +478,139 @@ pub(crate) fn sound_end(length: f64, speed: f64) -> Option<String> {
     (speed < 1.0 && length > 0.0).then(|| format!("atrim=end={end}", end = length / speed))
 }
 
-/// Write the finished `picture` to `output` unchanged, together with the sound
-/// of the clips it was made from, `speed` times as fast and `delay` seconds
-/// late. The sound of a single clip keeps its format, and may go on after the
-/// picture, up to `length` seconds of the source. For `progress` see [`FFmpegCommand::execute`].
-pub(crate) fn add_sound(
-    picture: &Path,
-    clips: &[(&Path, StitchAudio)],
-    length: f64,
-    speed: f64,
-    delay: f64,
-    output: &Path,
-    progress: impl Fn(f64, String) + Send + 'static,
-) -> Result<()> {
-    let mut graph = String::new();
-    let mut sound = if let [(_, clip)] = clips {
-        clip.padded(1, "").context("The clip has no sound")?
-    } else {
-        let mut parts = String::new();
-        // Input 0 is the picture.
-        for (input, (_, clip)) in (1..).zip(clips) {
-            graph.push_str(&format!("{part}[a{input}];", part = clip.stitched(input)));
-            parts.push_str(&format!("[a{input}]"));
-        }
-        format!("{parts}concat=n={count}:v=0:a=1", count = clips.len())
-    };
-    if speed != 1.0 {
-        for filter in atempo_filters(speed)
-            .into_iter()
-            .chain(sound_end(length, speed))
-        {
-            sound.push_str(&format!(",{filter}"));
-        }
-    }
-    graph.push_str(&format!("{sound},asetpts=PTS+{delay}/TB[a]"));
+/// The sound for a finished `picture`, from the clips it was made of: `speed`
+/// times as fast and `delay` seconds late. The sound of a single clip keeps its
+/// format, and may go on after the picture, up to `length` seconds of the source.
+pub(crate) struct AddedSound<'a> {
+    pub(crate) picture: &'a Path,
+    pub(crate) clips: Vec<(&'a Path, StitchAudio)>,
+    pub(crate) length: f64,
+    pub(crate) speed: f64,
+    pub(crate) delay: f64,
+}
 
-    let mut command = tool("ffmpeg");
-    command.args(["-y", "-hide_banner", "-loglevel", "error"]);
-    command.args(PROGRESS).arg("-i").arg(absolutize(picture));
-    for (clip, _) in clips {
-        command.arg("-i").arg(absolutize(clip));
+impl AddedSound<'_> {
+    /// Write the picture, unchanged, and the sound to `output`. For `progress`
+    /// see [`FFmpegCommand::execute`].
+    pub(crate) fn add(
+        &self,
+        output: &Path,
+        progress: impl Fn(f64, String) + Send + 'static,
+    ) -> Result<()> {
+        let total: f64 = self.clips.iter().map(|(_, clip)| clip.duration).sum();
+        let length = Length::Seconds(total / self.speed);
+        follow(&mut self.command(true, output)?, length, progress)
     }
-    command.args(["-filter_complex", &graph, "-map", "0:v:0", "-map", "[a]"]);
-    // Without a word on chapters, those of the clips would be used.
-    command.args(["-c:v", "copy", "-map_chapters", "0"]);
-    if is_mp4_family(output) {
-        command.args(["-movflags", "+faststart"]);
+
+    /// Whether the sound is why [`add`](Self::add) failed with `error` (see
+    /// [`fails_for_sound`]).
+    pub(crate) fn is_to_blame(&self, error: &anyhow::Error, output: &Path) -> bool {
+        fails_for_sound(error, output, |sound, output| self.command(sound, output))
     }
-    // Audio encoders start a little before zero. In these formats FFmpeg would
-    // move the picture to make up for that.
-    if has_extension(output, &["mkv", "webm", "avi", "wmv", "asf"]) {
-        command.args(["-avoid_negative_ts", "disabled"]);
+
+    fn command(&self, with_sound: bool, output: &Path) -> Result<Command> {
+        let mut command = tool("ffmpeg");
+        command.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        command
+            .args(PROGRESS)
+            .arg("-i")
+            .arg(absolutize(self.picture));
+        for (clip, _) in &self.clips {
+            command.arg("-i").arg(absolutize(clip));
+        }
+        command.args(["-map", "0:v:0"]);
+        if with_sound {
+            command.args(["-filter_complex", &self.graph()?, "-map", "[a]"]);
+        }
+        // Without a word on chapters, those of the clips would be used.
+        command.args(["-c:v", "copy", "-map_chapters", "0"]);
+        if is_mp4_family(output) {
+            command.args(["-movflags", "+faststart"]);
+        }
+        // Audio encoders start a little before zero. In these formats FFmpeg would
+        // move the picture to make up for that.
+        if has_extension(output, &["mkv", "webm", "avi", "wmv", "asf"]) {
+            command.args(["-avoid_negative_ts", "disabled"]);
+        }
+        command.arg(absolutize(output));
+        Ok(command)
     }
-    let total: f64 = clips.iter().map(|(_, clip)| clip.duration).sum();
-    let command = command.arg(absolutize(output));
-    follow(command, Length::Seconds(total / speed), progress)
+
+    fn graph(&self) -> Result<String> {
+        let mut graph = String::new();
+        let mut sound = if let [(_, clip)] = &self.clips[..] {
+            clip.padded(1, "").context("The clip has no sound")?
+        } else {
+            let mut parts = String::new();
+            // Input 0 is the picture.
+            for (input, (_, clip)) in (1..).zip(&self.clips) {
+                graph.push_str(&format!("{part}[a{input}];", part = clip.stitched(input)));
+                parts.push_str(&format!("[a{input}]"));
+            }
+            format!("{parts}concat=n={count}:v=0:a=1", count = self.clips.len())
+        };
+        if self.speed != 1.0 {
+            for filter in atempo_filters(self.speed)
+                .into_iter()
+                .chain(sound_end(self.length, self.speed))
+            {
+                sound.push_str(&format!(",{filter}"));
+            }
+        }
+        graph.push_str(&format!(
+            "{sound},asetpts=PTS+{delay}/TB[a]",
+            delay = self.delay
+        ));
+        Ok(graph)
+    }
+}
+
+/// Whether the sound is why a command that writes `output` failed with `error`:
+/// whether `command`, written nowhere, fails with the sound and works without. So
+/// a full disk is no reason, and neither is a crash.
+fn fails_for_sound(
+    error: &anyhow::Error,
+    output: &Path,
+    command: impl Fn(bool, &Path) -> Result<Command>,
+) -> bool {
+    if !is_reported(error) {
+        return false;
+    }
+    // The extension tells FFmpeg the format. Windows itself takes a file with
+    // the name NUL for its null device, except for newer versions.
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    let mut nowhere = dir.path().join("NUL");
+    if let Some(extension) = output.extension() {
+        nowhere.set_extension(extension);
+    }
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink("/dev/null", &nowhere);
+    log::info!("That failed; testing the sound");
+    let test = |sound| {
+        follow(
+            &mut command(sound, &nowhere)?,
+            Length::Seconds(0.0),
+            |_, _| {},
+        )
+    };
+    // Where it is an ordinary file after all, that has to have room to grow: it
+    // can hit the end of the disk, or the greatest size of a file.
+    let had_room = || {
+        let twice = || {
+            let file = std::fs::File::open(&nowhere)?;
+            let mut end = std::fs::OpenOptions::new().append(true).open(&nowhere)?;
+            let length = file.metadata()?.len();
+            std::io::copy(&mut file.take(length), &mut end)
+        };
+        !nowhere.is_file() || twice().is_ok()
+    };
+    test(false).is_ok()
+        // What the first test wrote there does not count.
+        && (!nowhere.is_file() || std::fs::File::create(&nowhere).is_ok())
+        && test(true).is_err_and(|e| is_reported(&e))
+        && had_room()
 }
 
 /// FFmpeg command builder with fluent interface
@@ -1202,29 +1319,13 @@ impl FFmpegCommand {
         }
     }
 
-    /// Whether the sound is why this stitch failed: whether a moment of black in
-    /// its place, written nowhere, fails with all of the sound and works without.
-    /// So a full disk is no reason, and neither is a crash.
-    pub(crate) fn sound_is_to_blame(&self) -> bool {
-        // The extension tells FFmpeg the format. Windows itself takes a file with
-        // the name NUL for its null device.
-        let Ok(dir) = tempfile::tempdir() else {
-            return false;
-        };
-        let mut nowhere = dir.path().join("NUL");
-        if let Some(extension) = self.output.extension() {
-            nowhere.set_extension(extension);
-        }
-        #[cfg(unix)]
-        if std::os::unix::fs::symlink("/dev/null", &nowhere).is_err() {
-            return false;
-        }
-        let test = |sound| {
-            let mut command = self.black(sound, &nowhere);
-            follow(&mut command, Length::Seconds(0.0), |_, _| {})
-        };
-        log::info!("The stitch failed; testing its sound");
-        test(false).is_ok() && test(true).is_err_and(|e| e.is::<Failed>() && !may_recover(&e))
+    /// Whether the sound is why this stitch failed with `error` (see
+    /// [`fails_for_sound`]). The test has a moment of black as the picture, but all
+    /// of the sound.
+    pub(crate) fn sound_is_to_blame(&self, error: &anyhow::Error) -> bool {
+        fails_for_sound(error, &self.output, |sound, output| {
+            Ok(self.black(sound, output))
+        })
     }
 
     /// The command of this stitch with a moment of black as the picture.
@@ -1496,7 +1597,7 @@ fn first_timestamp(path: &Path, options: &[&str]) -> Result<f64> {
             .args(options)
             .args(["-f", "framecrc", "-"]),
     )?;
-    ensure!(output.status.success(), "it cannot be decoded");
+    ensure_success(&output, || "it cannot be decoded".to_string())?;
     // "#tb 0: 1/90000", more such lines, then "0, DTS, PTS, ..." for each frame.
     let list = String::from_utf8_lossy(&output.stdout);
     let time_base = list.lines().find_map(|l| l.strip_prefix("#tb 0: 1/"));
@@ -1528,12 +1629,13 @@ pub(crate) fn video_span_from_packets(
             ])
             .arg(absolutize(path)),
     )?;
-    ensure!(
-        output.status.success(),
-        "Could not probe video packets for {path}: {stderr}",
-        path = path.display(),
-        stderr = String::from_utf8_lossy(&output.stderr).trim()
-    );
+    ensure_success(&output, || {
+        format!(
+            "Could not probe video packets for {path}: {stderr}",
+            path = path.display(),
+            stderr = String::from_utf8_lossy(&output.stderr).trim()
+        )
+    })?;
     let (first, end) = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {

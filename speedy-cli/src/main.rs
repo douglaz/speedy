@@ -101,9 +101,9 @@ struct Args {
     #[arg(short, long)]
     bitrate: Option<u32>,
 
-    /// Constant output quality (CRF 0-51, or 0-63 for vp9 and av1; lower is
-    /// better; HDR output defaults to 18). Cannot be combined with --bitrate;
-    /// ProRes takes neither
+    /// Constant output quality (CRF 0-51, or 0-63 for vp9 and av1, but not 0
+    /// with SVT-AV1; lower is better; HDR output defaults to 18). Cannot be
+    /// combined with --bitrate; ProRes takes neither
     #[arg(short, long, default_value = "23", conflicts_with = "bitrate")]
     quality: u8,
 
@@ -115,13 +115,14 @@ struct Args {
     #[arg(short, long)]
     threads: Option<usize>,
 
-    /// Enable two-pass video stabilization, which keeps the sound. Stitched
-    /// clips are stabilized separately.
+    /// Enable two-pass video stabilization. The sound is kept if it can be used
+    /// and the output format can hold it. Stitched clips are stabilized separately
     #[arg(long)]
     stabilize: bool,
 
     /// Disable stabilization, overriding a preset that enables it (e.g.
-    /// mavic4pro-dlog). Keeps the image 10-bit, which vidstab cannot.
+    /// mavic4pro-dlog). The codecs h265 and prores then keep 10 bits,
+    /// which vidstab cannot
     #[arg(long, conflicts_with = "stabilize")]
     no_stabilize: bool,
 
