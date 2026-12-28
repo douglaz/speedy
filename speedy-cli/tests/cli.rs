@@ -555,7 +555,7 @@ fn intermediate_files_go_as_soon_as_their_clip_is_stable() -> Result<()> {
         .output()?;
     assert!(run.status.success(), "{log}", log = stderr(&run));
     let seen = std::fs::read_to_string(dir.join("seen"))?;
-    assert_eq!(seen.trim(), "stab_0.mkv");
+    assert_eq!(seen.trim(), "metadata.txt stab_0.mkv");
     Ok(())
 }
 

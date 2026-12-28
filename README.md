@@ -132,6 +132,10 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   it says where it is.
 - `--bitrate` replaces the constant quality of the preset or the default. ProRes
   takes neither flag.
+- An MP4, MOV or Matroska clip whose end is seen to be missing, such as after an
+  incomplete copy, is refused. A cut in other formats, or between two fragments
+  of an MP4, does not show. A read error during the run stops it.
+- Chapters are left out when the speed changes.
 - A single clip keeps all its sound tracks. If the output format cannot hold
   them, or not all can be used, Speedy says which are left out. Stitches use the
   first track of each clip.

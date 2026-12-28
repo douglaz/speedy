@@ -629,6 +629,9 @@ impl VideoProcessor {
             .iter()
             .map(|path| probe(path))
             .collect::<Result<Vec<_>>>()?;
+        for (path, clip) in self.inputs.iter().zip(&probes) {
+            clip.ensure_whole(path)?;
+        }
         let info = &probes[0].info;
         log::info!(
             "Video info: {}x{}, {:.2} fps, {:.2}s duration, rotation: {}°, audio: {}",
@@ -1249,6 +1252,9 @@ impl VideoProcessor {
 
         let tmp = private_temp_dir("speedy-stab-", &std::env::temp_dir())?;
 
+        let metadata = tmp.path().join("metadata.txt");
+        std::fs::write(&metadata, &probes[0].metadata)?;
+
         // Stitched segments get a common size and frame rate, so the
         // stream-copy concat sees matching frames and time bases.
         let mut infos: Vec<_> = probes.iter().map(|clip| clip.info.clone()).collect();
@@ -1304,6 +1310,7 @@ impl VideoProcessor {
                 &graded,
                 &stabilized,
                 &trf,
+                stitch.is_none().then_some(&metadata),
                 &enc,
                 &params,
                 RETRY_ATTEMPTS,
@@ -1319,7 +1326,8 @@ impl VideoProcessor {
         }
         if stitch.is_some() {
             let total = total_length(&infos) / self.speed_multiplier;
-            stabilize::concat_with(&segments, output, total, bar.step("Joining clips"))?;
+            let progress = bar.step("Joining clips");
+            stabilize::concat_with(&segments, output, Some(&metadata), total, progress)?;
         }
         Ok(StabilizedParts {
             infos,
@@ -1846,6 +1854,9 @@ mod tests {
 
     fn clip() -> Probe {
         Probe {
+            is_hevc: false,
+            ends: Vec::new(),
+            metadata: String::new(),
             info: info(3840, 2160, 0),
             film: "0".to_string(),
             base_rate: Some("60/1".to_string()),

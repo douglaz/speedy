@@ -136,10 +136,7 @@ impl Preset {
 
             Preset::FastPreview => {
                 // Fast preview (lower quality, faster processing)
-                processor
-                    .codec("h264")
-                    .preset_rate(RateControl::Crf(28))
-                    .threads(1)
+                processor.codec("h264").preset_rate(RateControl::Crf(28))
             }
 
             Preset::Archive => {
