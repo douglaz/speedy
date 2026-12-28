@@ -115,9 +115,13 @@ fn names_with_ffmpeg_syntax_are_taken_literally() -> Result<()> {
     let dir = clips()?;
     let dir = dir.path();
     std::fs::rename(dir.join("a.mp4"), dir.join("12:30.mp4"))?;
+    // FFmpeg says this about an output that is not complete.
+    let message = "Error writing trailer of b.mp4";
+    std::fs::copy(dir.join("b.mp4"), dir.join(message))?;
     let cube = format!("LUT_3D_SIZE 2\n{}", "0 0 0\n".repeat(8));
     for (input, lut) in [
         ("12:30.mp4", "plain.cube"),
+        (message, "plain.cube"),
         ("b.mp4", "x:y.cube"),
         ("b.mp4", "it's.cube"),
         ("b.mp4", r"a\b.cube"),
@@ -443,6 +447,7 @@ fn assert_unfinished_run_changes_nothing(
                 .arg("-i")
                 .args(route)
                 .args(["-o", "out/out.mp4"])
+                .env("AV_LOG_FORCE_COLOR", "1")
                 .spawn()?;
             if let Some(signal) = signal {
                 while !started.exists() && child.try_wait()?.is_none() {
@@ -579,11 +584,16 @@ fn a_replaced_output_keeps_its_group() -> Result<()> {
 }
 
 #[cfg(unix)]
-const ENDS: [(&str, Option<&str>); 3] = [
+const ENDS: [(&str, Option<&str>); 4] = [
     ("exit 1", None),
     // Both pipes stay full.
     ("exec yes >&2", Some("INT")),
     ("exec yes", Some("TERM")),
+    // FFmpeg 5.1 on a full disk, with much to say before and after.
+    (
+        "yes | head -n 50000 >&2; echo \"${AV_LOG_FORCE_COLOR}Error writing trailer of x: No space left\" >&2; yes | head -n 50000 >&2; exit 0",
+        None,
+    ),
 ];
 
 #[cfg(unix)]
