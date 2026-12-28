@@ -599,11 +599,13 @@ fn a_stopped_ffmpeg_says_nothing_about_the_sound() -> Result<()> {
     let check = r#"case "$*" in *0:a:0*framecrc*) kill -TERM $$;; esac"#;
     let memory = r#"case "$*" in *0:a:0*framecrc*) exit 244;; esac"#;
     let write = r#"case "$last $*" in
-        */NUL.mp4\ *'[a]'*) echo 'no such luck' >&2; exit 1;;
+        */NUL.mp4\ *'[a'*) echo 'no such luck' >&2; exit 1;;
         */NUL.mp4\ *) ;;
-        *.mp4\ *'[a]'*) exit 255;;
+        *.mp4\ *'[a'*) exit 255;;
     esac"#;
-    for hook in [check, memory, write] {
+    // Or the user has no more room on the disk (Linux).
+    let quota = write.replace("255", "134");
+    for hook in [check, memory, write, &quota] {
         for args in [&["a.mp4", "--stabilize"][..], &["a.mp4", "b.mp4"]] {
             let dir = clips()?;
             let dir = dir.path();

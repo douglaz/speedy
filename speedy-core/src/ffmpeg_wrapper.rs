@@ -178,8 +178,9 @@ fn is_reported(error: &anyhow::Error) -> bool {
         code.wrapping_neg()
     };
     // No such file, input or output error, try again (35 on macOS), out of
-    // memory, too many open files (2), file too large, no space left.
-    let of_system = [2, 5, 11, 35, 12, 23, 24, 27, 28].contains(&error_number);
+    // memory, no permission, too many open files (2), file too large, no space
+    // left, and, on Linux, disk quota exceeded.
+    let of_system = [2, 5, 11, 35, 12, 13, 23, 24, 27, 28, 122].contains(&error_number);
     !of_system && ![3, 123, 255].contains(&code) && !may_recover(error)
 }
 
@@ -412,6 +413,8 @@ const STITCH_AUDIO: &str = "aresample=48000,aformat=channel_layouts=stereo";
 
 #[derive(Debug, Clone)]
 pub(crate) struct StitchAudio {
+    /// Which of the sound tracks of the clip, from 0 on.
+    pub track: usize,
     /// Audio start relative to the picture. A missing track is silent.
     pub offset: Option<f64>,
     /// Length of the picture this clip gives the stitch, in seconds, before a
@@ -427,8 +430,9 @@ impl StitchAudio {
         // If no sample is left, `apad` puts out silence without timestamps,
         // which concat refuses. So count the samples.
         Some(format!(
-            "[{input}:a]asetpts=PTS-STARTPTS+({offset})/TB,{SYNC_AUDIO},\
-             {format}apad=whole_dur={duration},asetpts=N/SR/TB"
+            "[{input}:a:{track}]asetpts=PTS-STARTPTS+({offset})/TB,{SYNC_AUDIO},\
+             {format}apad=whole_dur={duration},asetpts=N/SR/TB",
+            track = self.track
         ))
     }
 
@@ -479,11 +483,13 @@ pub(crate) fn sound_end(length: f64, speed: f64) -> Option<String> {
 }
 
 /// The sound for a finished `picture`, from the clips it was made of: `speed`
-/// times as fast and `delay` seconds late. The sound of a single clip keeps its
-/// format, and may go on after the picture, up to `length` seconds of the source.
+/// times as fast and `delay` seconds late. A single clip can have several tracks,
+/// each of which keeps its format, and may go on after the picture, up to `length`
+/// seconds of the source. Of more clips there is one track each, to be joined.
 pub(crate) struct AddedSound<'a> {
     pub(crate) picture: &'a Path,
-    pub(crate) clips: Vec<(&'a Path, StitchAudio)>,
+    pub(crate) clips: Vec<&'a Path>,
+    pub(crate) sounds: Vec<StitchAudio>,
     pub(crate) length: f64,
     pub(crate) speed: f64,
     pub(crate) delay: f64,
@@ -497,7 +503,8 @@ impl AddedSound<'_> {
         output: &Path,
         progress: impl Fn(f64, String) + Send + 'static,
     ) -> Result<()> {
-        let total: f64 = self.clips.iter().map(|(_, clip)| clip.duration).sum();
+        let parts = self.clips.iter().zip(&self.sounds);
+        let total: f64 = parts.map(|(_, sound)| sound.duration).sum();
         let length = Length::Seconds(total / self.speed);
         follow(&mut self.command(true, output)?, length, progress)
     }
@@ -515,12 +522,19 @@ impl AddedSound<'_> {
             .args(PROGRESS)
             .arg("-i")
             .arg(absolutize(self.picture));
-        for (clip, _) in &self.clips {
+        for clip in &self.clips {
             command.arg("-i").arg(absolutize(clip));
         }
         command.args(["-map", "0:v:0"]);
         if with_sound {
-            command.args(["-filter_complex", &self.graph()?, "-map", "[a]"]);
+            let tracks = self.tracks()?;
+            command.args(["-filter_complex", &tracks.join(";")]);
+            for (output, sound) in self.sounds.iter().enumerate().take(tracks.len()) {
+                command.args(["-map", &format!("[a{output}]")]);
+                if tracks.len() > 1 {
+                    command.args(keep_track_name(output, 1, sound.track));
+                }
+            }
         }
         // Without a word on chapters, those of the clips would be used.
         command.args(["-c:v", "copy", "-map_chapters", "0"]);
@@ -536,33 +550,46 @@ impl AddedSound<'_> {
         Ok(command)
     }
 
-    fn graph(&self) -> Result<String> {
-        let mut graph = String::new();
-        let mut sound = if let [(_, clip)] = &self.clips[..] {
-            clip.padded(1, "").context("The clip has no sound")?
+    /// The filters that make each track of the output, `[a0]` and so on.
+    fn tracks(&self) -> Result<Vec<String>> {
+        // Input 0 is the picture.
+        let sources = if self.clips.len() == 1 {
+            let padded = self.sounds.iter().map(|sound| sound.padded(1, ""));
+            let padded: Option<Vec<_>> = padded.collect();
+            padded.context("The clip has no sound")?
         } else {
+            let mut graph = String::new();
             let mut parts = String::new();
-            // Input 0 is the picture.
-            for (input, (_, clip)) in (1..).zip(&self.clips) {
-                graph.push_str(&format!("{part}[a{input}];", part = clip.stitched(input)));
-                parts.push_str(&format!("[a{input}]"));
+            for (input, sound) in (1..).zip(&self.sounds) {
+                graph.push_str(&format!("{part}[p{input}];", part = sound.stitched(input)));
+                parts.push_str(&format!("[p{input}]"));
             }
-            format!("{parts}concat=n={count}:v=0:a=1", count = self.clips.len())
+            let count = self.clips.len();
+            vec![format!("{graph}{parts}concat=n={count}:v=0:a=1")]
         };
+        let mut filters = String::new();
         if self.speed != 1.0 {
             for filter in atempo_filters(self.speed)
                 .into_iter()
                 .chain(sound_end(self.length, self.speed))
             {
-                sound.push_str(&format!(",{filter}"));
+                filters.push_str(&format!(",{filter}"));
             }
         }
-        graph.push_str(&format!(
-            "{sound},asetpts=PTS+{delay}/TB[a]",
-            delay = self.delay
-        ));
-        Ok(graph)
+        let delay = self.delay;
+        let track =
+            |(output, source)| format!("{source}{filters},asetpts=PTS+{delay}/TB[a{output}]");
+        Ok(sources.into_iter().enumerate().map(track).collect())
     }
+}
+
+/// Options that give track `output` the name and the language of a sound track of
+/// an input. Filters lose them.
+fn keep_track_name(output: usize, input: usize, track: usize) -> [String; 2] {
+    [
+        format!("-map_metadata:s:a:{output}"),
+        format!("{input}:s:a:{track}"),
+    ]
 }
 
 /// Whether the sound is why a command that writes `output` failed with `error`:
@@ -654,6 +681,9 @@ pub struct FFmpegCommand {
     no_autorotate: bool,
     /// The film in each input (see [`Probe::film`]). Empty: the first picture.
     films: Vec<String>,
+    /// How many sound tracks of a single input to keep, from the first on. 0 leaves
+    /// that to FFmpeg, but takes only the first one if there are filters for it.
+    sound_tracks: usize,
 }
 
 impl FFmpegCommand {
@@ -688,6 +718,7 @@ impl FFmpegCommand {
             working_dir: None,
             no_autorotate: false,
             films: Vec::new(),
+            sound_tracks: 0,
         }
     }
 
@@ -726,6 +757,46 @@ impl FFmpegCommand {
     pub(crate) fn films(mut self, films: Vec<String>) -> Self {
         self.films = films;
         self
+    }
+
+    /// Keep this many sound tracks of a single input.
+    pub(crate) fn sound_tracks(mut self, count: usize) -> Self {
+        self.sound_tracks = count;
+        self
+    }
+
+    /// Whether FFmpeg can choose the streams itself, as no filter needs one.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.concat_normalize.is_none()
+            && self.video_filters.is_empty()
+            && self.audio_filters.is_empty()
+    }
+
+    /// The sound of a single input: the graph that filters it, empty if there are
+    /// no filters, and the options that map it.
+    fn sound(&self) -> (String, Vec<String>) {
+        let filters = self.audio_filters.join(",");
+        let tracks: Vec<_> = match self.sound_tracks {
+            0 if filters.is_empty() => vec![("0:a?".to_string(), String::new())],
+            0 => vec![("0:a".to_string(), "[a]".to_string())],
+            count => (0..count)
+                .map(|track| (format!("0:a:{track}"), format!("[a{track}]")))
+                .collect(),
+        };
+        let mut graph = Vec::new();
+        let mut options = Vec::new();
+        for (track, (source, label)) in tracks.into_iter().enumerate() {
+            if filters.is_empty() {
+                options.extend(["-map".to_string(), source]);
+                continue;
+            }
+            graph.push(format!("[{source}]{filters}{label}"));
+            options.extend(["-map".to_string(), label]);
+            if self.sound_tracks > 1 {
+                options.extend(keep_track_name(track, 0, track));
+            }
+        }
+        (graph.join("; "), options)
     }
 
     fn film(&self, input: usize) -> &str {
@@ -1209,44 +1280,34 @@ impl FFmpegCommand {
             }
         } else {
             // Single-input mode: apply video/audio filters to input 0.
-            let mut filter_complex = String::new();
-            let mut has_video_filters = false;
-            let mut has_audio_filters = false;
-
+            let (sound_graph, sound) = if self.video_only {
+                Default::default()
+            } else {
+                self.sound()
+            };
+            let mut graph = Vec::new();
             if !self.video_filters.is_empty() {
                 // The trailing format guards against RGB-producing filters (e.g.
                 // lut3d) leaving the output as gbrp, which breaks many encoders.
-                filter_complex.push_str(&format!(
+                graph.push(format!(
                     "[0:{film}]{video_chain},format={out_fmt}[v]",
                     film = self.film(0)
                 ));
-                has_video_filters = true;
+            }
+            if !sound_graph.is_empty() {
+                graph.push(sound_graph);
             }
 
-            if !self.video_only && !self.audio_filters.is_empty() {
-                if has_video_filters {
-                    filter_complex.push_str("; ");
-                }
-                filter_complex.push_str(&format!("[0:a]{}[a]", self.audio_filters.join(",")));
-                has_audio_filters = true;
-            }
-
-            if !filter_complex.is_empty() {
-                cmd.arg("-filter_complex");
-                cmd.arg(&filter_complex);
-
-                // Map the filtered outputs
-                if has_video_filters {
-                    cmd.args(["-map", "[v]"]);
+            if !graph.is_empty() {
+                cmd.args(["-filter_complex", &graph.join("; ")]);
+                let picture = if self.video_filters.is_empty() {
+                    "0:v?"
                 } else {
-                    cmd.args(["-map", "0:v?"]);
-                }
-
-                if has_audio_filters {
-                    cmd.args(["-map", "[a]"]);
-                } else if !self.video_only {
-                    cmd.args(["-map", "0:a?"]);
-                }
+                    "[v]"
+                };
+                cmd.args(["-map", picture]).args(sound);
+            } else if !self.video_only && self.sound_tracks > 0 {
+                cmd.args(map_film(self.film(0))).args(sound);
             }
 
             // Drop audio entirely for video-only outputs (also covers the
@@ -1319,7 +1380,7 @@ impl FFmpegCommand {
         }
     }
 
-    /// Whether the sound is why this stitch failed with `error` (see
+    /// Whether the sound is why this command failed with `error` (see
     /// [`fails_for_sound`]). The test has a moment of black as the picture, but all
     /// of the sound.
     pub(crate) fn sound_is_to_blame(&self, error: &anyhow::Error) -> bool {
@@ -1328,7 +1389,7 @@ impl FFmpegCommand {
         })
     }
 
-    /// The command of this stitch with a moment of black as the picture.
+    /// This command with a moment of black as the picture.
     fn black(&self, sound: bool, output: &Path) -> Command {
         let mut command = tool("ffmpeg");
         if let Some(dir) = &self.working_dir {
@@ -1351,7 +1412,14 @@ impl FFmpegCommand {
             picture = picture.join(","),
             format = self.output_pixel_format()
         );
-        if sound {
+        let mut maps = Vec::new();
+        if sound && self.concat_normalize.is_none() {
+            let (filters, options) = self.sound();
+            if !filters.is_empty() {
+                graph.push_str(&format!(";{filters}"));
+            }
+            maps = options;
+        } else if sound {
             let mut parts = String::new();
             for (i, clip) in self.concat_audio.iter().enumerate() {
                 graph.push_str(&format!(";{sound}[a{i}]", sound = clip.stitched(i)));
@@ -1363,11 +1431,10 @@ impl FFmpegCommand {
                 graph.push_str(&format!(",{filter}"));
             }
             graph.push_str("[a]");
+            maps.extend(["-map", "[a]"].map(String::from));
         }
         command.args(["-filter_complex", &graph, "-map", "[v]"]);
-        if sound {
-            command.args(["-map", "[a]"]);
-        }
+        command.args(maps);
         self.add_encoders(&mut command);
         // The encoder can hold back the short picture until much of the sound is
         // written. FLV then refuses pictures that begin before zero, as those of a
@@ -1466,6 +1533,10 @@ pub(crate) struct Probe {
     pub base_rate: Option<String>,
     /// Its average rate (`avg_frame_rate`).
     pub average_rate: Option<String>,
+    pub sound_tracks: usize,
+    /// Whether there is one picture, and nothing that FFmpeg would keep besides it
+    /// and sound, such as subtitles.
+    pub is_simple: bool,
 }
 
 pub(crate) fn probe(path: &Path) -> Result<Probe> {
@@ -1501,6 +1572,9 @@ pub(crate) fn probe(path: &Path) -> Result<Probe> {
             .map_or("v".to_string(), |index| index.to_string()),
         base_rate,
         average_rate: rate("avg_frame_rate"),
+        sound_tracks: streams(&json, "audio").count(),
+        is_simple: streams(&json, "video").count() == 1
+            && streams(&json, "subtitle").next().is_none(),
     })
 }
 
@@ -1582,10 +1656,11 @@ pub(crate) fn first_picture(path: &Path, stream: &[String]) -> Result<f64> {
     first_timestamp(path, &options)
 }
 
-/// The timestamp of the first sound. Fails if the first part of the track cannot
-/// be decoded and converted for a stitch.
-pub(crate) fn first_sound(path: &Path) -> Result<f64> {
-    let options = ["-map", "0:a:0", "-frames:a", "100", "-af", STITCH_AUDIO];
+/// The timestamp of the first sound in a track. Fails if the first part of the
+/// track cannot be decoded and converted for a stitch.
+pub(crate) fn first_sound(path: &Path, track: usize) -> Result<f64> {
+    let track = format!("0:a:{track}");
+    let options = ["-map", &track, "-frames:a", "100", "-af", STITCH_AUDIO];
     first_timestamp(path, &options)
 }
 
