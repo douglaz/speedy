@@ -19,10 +19,11 @@
 //! primitives so that smoothing never crosses a hard cut between clips.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::color::{filter_listing, listed};
+use crate::color::{filter_listing, filter_quote, listed};
 use crate::ffmpeg_wrapper::{
     Length, PROGRESS, absolutize, count_packets, ensure_not_interrupted, follow, hevc_tag,
     is_mp4_family, map_film, may_recover, metadata_of, probe, tool,
@@ -74,12 +75,12 @@ pub(crate) fn ensure_vidstab_filters() -> Result<()> {
     Ok(())
 }
 
-/// The trailing filename of a path (for referencing a `.trf` by name from the
-/// ffmpeg working directory), falling back to the full path string.
-fn file_name_str(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+/// The name of a `.trf` file as a filter option, for an ffmpeg that runs in the
+/// directory of the file.
+fn trf_option(path: &Path) -> Result<String> {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.with_context(|| format!("Cannot use the name {}", path.display()))?;
+    Ok(filter_quote(name))
 }
 
 /// The directory to run ffmpeg from for a `.trf` path: its parent, unless that
@@ -107,7 +108,7 @@ pub fn frame_count(path: &Path) -> Option<u64> {
 ///
 /// Detection runs on a brightness-normalized copy so exposure changes do not
 /// register as motion. Retried until the `.trf` is written non-empty. An error
-/// that FFmpeg reports itself is final.
+/// that FFmpeg reports itself is final. The name of `trf` has to be UTF-8.
 pub fn detect(input: &Path, trf: &Path, params: &VidstabParams, attempts: u32) -> Result<()> {
     detect_with(input, trf, params, attempts, |_, _| {})
 }
@@ -130,7 +131,7 @@ pub(crate) fn detect_with(
         "normalize=smoothing=0,format=yuv444p,vidstabdetect=shakiness={shakiness}:accuracy={accuracy}:result={name}",
         shakiness = params.shakiness,
         accuracy = params.accuracy,
-        name = file_name_str(trf),
+        name = trf_option(trf)?,
     );
     // Absolutize input now: ffmpeg runs from the .trf directory below, so a
     // relative input would otherwise resolve against that, not the caller's cwd.
@@ -205,7 +206,7 @@ fn keep_frames(output: &Path) -> Vec<String> {
 ///
 /// Retried until the output's frame count matches the input — guarding against
 /// intermittent filter/encoder crashes that leave a truncated file. An error that
-/// FFmpeg reports itself is final.
+/// FFmpeg reports itself is final. The name of `trf` has to be UTF-8.
 pub fn transform(
     input: &Path,
     output: &Path,
@@ -248,7 +249,7 @@ pub(crate) fn transform_with(
     let vf = format!(
         "copy,vidstabtransform=input={name}:smoothing={smoothing}:optzoom=1:interpol=bicubic,\
          unsharp=5:5:0.6:3:3:0.3",
-        name = file_name_str(trf),
+        name = trf_option(trf)?,
         smoothing = params.smoothing,
     );
     let output_abs = absolutize(output);
@@ -300,11 +301,9 @@ pub(crate) fn transform_with(
 /// Concatenate already-encoded segments (same codec/params) without re-encoding,
 /// via ffmpeg's concat demuxer.
 ///
-/// ffmpeg runs from the segments' directory and references each by filename, so
-/// segment/list paths (which may sit under a TMPDIR with spaces, quotes,
-/// backslashes, or non-UTF-8 bytes) never need ffconcat escaping. The list lives
-/// in that same per-run temp dir, so concurrent runs don't share it. The output
-/// is absolutized so the working-directory change can't redirect it.
+/// ffmpeg runs from the segments' directory, which has to be the same for all, and
+/// reads their names, which cannot have line breaks, from a temporary file there. The output is absolutized so the
+/// working-directory change can't redirect it.
 pub fn concat(segments: &[PathBuf], output: &Path) -> Result<()> {
     concat_with(segments, output, None, 0.0, |_, _| {})
 }
@@ -329,19 +328,21 @@ pub(crate) fn concat_with(
         bail!("all concat segments must be in the same directory");
     }
     let dir = work_dir(&segments[0]).unwrap_or(Path::new("."));
-    let list = dir.join("concat-list.txt");
-    let mut body = String::new();
-    for seg in segments {
-        body.push_str(&format!("file '{name}'\n", name = file_name_str(seg)));
-    }
-    std::fs::write(&list, &body)?;
+    let mut list = tempfile::Builder::new()
+        .prefix("speedy-list-")
+        .suffix(".txt")
+        .tempfile_in(dir)
+        .with_context(|| format!("Cannot write a list in {}", dir.display()))?;
+    list.write_all(&concat_list(segments)?)?;
 
     let output_abs = absolutize(output);
     let mut cmd = tool("ffmpeg");
     cmd.current_dir(dir)
         .args(["-y", "-hide_banner", "-loglevel", "error"]);
     cmd.args(PROGRESS)
-        .args(["-f", "concat", "-safe", "0", "-i", "concat-list.txt"]);
+        .args(["-f", "concat", "-safe", "0", "-i"])
+        // Only the name: in a folder such as `a?b`, ffmpeg would misread the rest.
+        .arg(list.path().file_name().context("no list")?);
     if let Some(metadata) = metadata {
         cmd.args(["-f", "ffmetadata", "-i"]);
         cmd.arg(absolutize(metadata)).args(["-map", "0:v"]);
@@ -351,14 +352,29 @@ pub(crate) fn concat_with(
     }
     cmd.args(["-c", "copy"]);
     cmd.args(metadata_of(metadata.iter().count(), &output_abs));
-    let joined = follow(cmd.arg(&output_abs), Length::Seconds(total), progress);
-    if let Err(e) = std::fs::remove_file(&list) {
-        log::debug!(
-            "could not remove concat list {list}: {e}",
-            list = list.display()
+    follow(cmd.arg(&output_abs), Length::Seconds(total), progress).context("concat failed")
+}
+
+/// The names of `segments` in the form that ffmpeg's concat demuxer reads.
+fn concat_list(segments: &[PathBuf]) -> Result<Vec<u8>> {
+    let mut list = Vec::new();
+    for segment in segments {
+        let name = segment.file_name().unwrap_or_default().as_encoded_bytes();
+        ensure!(
+            !name.is_empty() && !name.contains(&b'\n') && !name.contains(&b'\r'),
+            "Cannot join {segment:?}: its name is empty or has a line break"
         );
+        // Without the `./`, a name such as `data:1.mkv` would be read as a URL.
+        list.extend(b"file './");
+        for part in name.split_inclusive(|&byte| byte == b'\'') {
+            list.extend(part);
+            if part.ends_with(b"'") {
+                list.extend(b"\\''");
+            }
+        }
+        list.extend(b"'\n");
     }
-    joined.context("concat failed")
+    Ok(list)
 }
 
 #[cfg(test)]
@@ -389,13 +405,45 @@ mod tests {
         assert!(concat(&segs, Path::new("/tmp/out.mp4")).is_err());
     }
 
+    /// Names that mean something to the parsers of ffmpeg, in the folder of a user
+    /// who has a `concat-list.txt` too.
+    #[cfg(unix)]
     #[test]
-    fn trf_is_referenced_by_bare_filename() {
-        // The filter must reference the .trf by name (no directory), so an
-        // absolute path with colons/backslashes never hits the filtergraph.
-        let name = file_name_str(Path::new("/tmp/speedy-stab-1/t_0.trf"));
-        assert_eq!(name, "t_0.trf");
-        assert!(!name.contains('/') && !name.contains(':'), "name: {name}");
+    fn any_file_name_can_be_stabilized_and_joined() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("it's a?b#c%20");
+        std::fs::create_dir(&dir)?;
+        let path = |name: &str| dir.join(name);
+        std::fs::write(path("concat-list.txt"), "mine")?;
+        let source = path("source.mkv");
+        let made = tool("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=160x90:d=0.4", "-c:v", "libx264"])
+            .arg(&source)
+            .status()?;
+        ensure!(made.success());
+        let enc = EncodeOpts {
+            codec: "libx264",
+            rate: None,
+            threads: None,
+        };
+        let params = VidstabParams::default();
+        let mut segments = Vec::new();
+        for name in ["it's, [a];b=c", "data:1?2#3", " \\ "] {
+            let (trf, segment) = (path(name), path(&format!("{name}.mkv")));
+            detect(&source, &trf, &params, 1)?;
+            assert!(trf.metadata()?.len() > 0, "{name:?}");
+            transform(&source, &segment, &trf, &enc, &params, 1)?;
+            segments.push(segment);
+        }
+        let joined = path("joined.mkv");
+        concat(&segments, &joined)?;
+        assert_eq!(frame_count(&joined), Some(3 * count_packets(&source)?));
+        assert_eq!(std::fs::read(path("concat-list.txt"))?, b"mine");
+        // Theirs, the source, three times two files, and the result: no list.
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 9);
+        assert!(concat(&[path("a\nfile b")], &joined).is_err());
+        Ok(())
     }
 
     #[test]

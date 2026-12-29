@@ -496,6 +496,11 @@ impl StitchAudio {
     }
 }
 
+/// The factors by which the speed can change. Far beyond, times are no longer
+/// numbers that FFmpeg can use.
+pub const SPEEDS: std::ops::RangeInclusive<f64> = 0.001..=100_000.0;
+pub(crate) const SPEEDS_HELP: &str = "must be between 0.001 and 100000";
+
 /// Filters that change the speed of sound but not its pitch. One `atempo` covers
 /// 0.5-2.0; they are chained for anything beyond.
 ///
@@ -656,17 +661,20 @@ fn is_fragmented(path: &Path) -> std::io::Result<bool> {
     // The parts of a file, each with its size and its name.
     while file.read_exact(&mut head).is_ok() {
         let [a, b, c, d, name @ ..] = head;
-        if &name == b"moof" {
-            return Ok(true);
-        }
         let rest = match u32::from_be_bytes([a, b, c, d]) {
-            0 => break,
             1 => {
                 file.read_exact(&mut head)?;
-                u64::from_be_bytes(head).saturating_sub(16)
+                u64::from_be_bytes(head).checked_sub(16)
             }
-            size => u64::from(size).saturating_sub(8),
+            size => u64::from(size).checked_sub(8),
         };
+        // 0 means up to the end of the file. Other sizes that do not even hold the
+        // head are wrong, and then so is all that follows.
+        let Some(rest) = rest else { break };
+        if &name == b"moof" {
+            let end = file.stream_position()?.saturating_add(rest);
+            return Ok(end <= file.metadata()?.len());
+        }
         file.seek(SeekFrom::Current(rest.try_into().unwrap_or(i64::MAX)))?;
     }
     Ok(false)
@@ -792,9 +800,11 @@ pub struct FFmpegCommand {
     films: Vec<String>,
     /// Metadata for the output, in the form of [`Probe::metadata`].
     metadata: Option<PathBuf>,
-    /// How many sound tracks of a single input to keep, from the first on. 0 leaves
-    /// that to FFmpeg, but takes only the first one if there are filters for it.
-    sound_tracks: usize,
+    /// Which sound tracks of a single input to keep. None leaves that to FFmpeg, but
+    /// takes only the first one if there are filters for it.
+    sound_tracks: Vec<usize>,
+    /// The sound tracks that FFmpeg must not choose.
+    unusable: Vec<usize>,
 }
 
 impl FFmpegCommand {
@@ -830,7 +840,8 @@ impl FFmpegCommand {
             no_autorotate: false,
             films: Vec::new(),
             metadata: None,
-            sound_tracks: 0,
+            sound_tracks: Vec::new(),
+            unusable: Vec::new(),
         }
     }
 
@@ -871,9 +882,15 @@ impl FFmpegCommand {
         self
     }
 
-    /// Keep this many sound tracks of a single input.
-    pub(crate) fn sound_tracks(mut self, count: usize) -> Self {
-        self.sound_tracks = count;
+    /// Keep these sound tracks of a single input.
+    pub(crate) fn sound_tracks(mut self, tracks: Vec<usize>) -> Self {
+        self.sound_tracks = tracks;
+        self
+    }
+
+    /// Leave the choice to FFmpeg, but not of these sound tracks of a single input.
+    pub(crate) fn without_sound_tracks(mut self, tracks: Vec<usize>) -> Self {
+        self.unusable = tracks;
         self
     }
 
@@ -888,24 +905,25 @@ impl FFmpegCommand {
     /// no filters, and the options that map it.
     fn sound(&self) -> (String, Vec<String>) {
         let filters = self.audio_filters.join(",");
-        let tracks: Vec<_> = match self.sound_tracks {
-            0 if filters.is_empty() => vec![("0:a?".to_string(), String::new())],
-            0 => vec![("0:a".to_string(), "[a]".to_string())],
-            count => (0..count)
-                .map(|track| (format!("0:a:{track}"), format!("[a{track}]")))
+        let tracks: Vec<_> = match &self.sound_tracks[..] {
+            [] if filters.is_empty() => vec![(0, "0:a?".to_string(), String::new())],
+            [] => vec![(0, "0:a".to_string(), "[a]".to_string())],
+            tracks => tracks
+                .iter()
+                .map(|&track| (track, format!("0:a:{track}"), format!("[a{track}]")))
                 .collect(),
         };
         let mut graph = Vec::new();
         let mut options = Vec::new();
-        for (track, (source, label)) in tracks.into_iter().enumerate() {
+        for (output, (track, source, label)) in tracks.into_iter().enumerate() {
             if filters.is_empty() {
                 options.extend(["-map".to_string(), source]);
                 continue;
             }
             graph.push(format!("[{source}]{filters}{label}"));
             options.extend(["-map".to_string(), label]);
-            if self.sound_tracks > 1 {
-                options.extend(keep_track_name(track, 0, track));
+            if self.sound_tracks.len() > 1 {
+                options.extend(keep_track_name(output, 0, track));
             }
         }
         (graph.join("; "), options)
@@ -1046,11 +1064,11 @@ impl FFmpegCommand {
     /// rate: a speed-up then drops frames (a shorter clip at a normal fps) and a
     /// slow-down duplicates them. Pass `None` to keep the raw retimed stream.
     ///
-    /// If `has_audio` is false, only video speed is adjusted. A multiplier that
-    /// is not positive and finite is ignored with a warning.
+    /// If `has_audio` is false, only video speed is adjusted. A multiplier outside
+    /// of [`SPEEDS`] is ignored with a warning.
     pub fn speed(mut self, multiplier: f64, has_audio: bool, output_fps: Option<&str>) -> Self {
-        if !(multiplier.is_finite() && multiplier > 0.0) {
-            log::warn!("Ignoring invalid speed {multiplier}; expected a positive, finite number");
+        if !SPEEDS.contains(&multiplier) {
+            log::warn!("Ignoring invalid speed {multiplier:?}; {SPEEDS_HELP}");
             return self;
         }
         if multiplier != 1.0 {
@@ -1208,7 +1226,8 @@ impl FFmpegCommand {
         self
     }
 
-    /// Apply color curves
+    /// Apply color curves. The options go to FFmpeg as they are, unlike those of
+    /// [`VideoProcessor`](crate::VideoProcessor), which are checked first.
     pub fn curves(mut self, curves_str: &str) -> Self {
         // Curves can be preset names or custom curve definitions
         // Examples: "preset=lighter", "red='0/0 0.5/0.6 1/1'"
@@ -1292,7 +1311,7 @@ impl FFmpegCommand {
     /// Note: `--stabilize` still narrows the image to 8 bits, because the vidstab
     /// filters are 8-bit only and ffmpeg auto-inserts the conversion around them.
     /// Only an unstabilized run keeps 10 bits end to end.
-    fn output_pixel_format(&self) -> &'static str {
+    pub(crate) fn output_pixel_format(&self) -> &'static str {
         match self.video_codec.as_deref() {
             Some(codec) if codec.contains("prores") => "yuv422p10le",
             Some(codec) if codec.contains("x265") => "yuv420p10le",
@@ -1331,6 +1350,9 @@ impl FFmpegCommand {
         for input in &self.inputs {
             if self.no_autorotate {
                 cmd.arg("-noautorotate");
+            }
+            for track in &self.unusable {
+                cmd.args([&format!("-discard:a:{track}"), "all"]);
             }
             cmd.arg("-i").arg(input);
         }
@@ -1432,7 +1454,7 @@ impl FFmpegCommand {
                     "[v]"
                 };
                 cmd.args(["-map", picture]).args(sound);
-            } else if !self.video_only && self.sound_tracks > 0 {
+            } else if !self.video_only && !self.sound_tracks.is_empty() {
                 cmd.args(map_film(self.film(0))).args(sound);
             }
 
@@ -1678,7 +1700,7 @@ pub(crate) struct Probe {
 impl Probe {
     /// Fail if the end of this clip is missing, for example because it was not copied
     /// to the end. FFmpeg would take what is there, and call that a success.
-    pub(crate) fn ensure_whole(&self, path: &Path) -> Result<()> {
+    pub(crate) fn ensure_whole(&self, file: &Path) -> Result<()> {
         /// Seconds. The last packet may be a little off.
         const TOLERANCE: f64 = 1.0;
         for (stream, end) in &self.ends {
@@ -1691,9 +1713,14 @@ impl Probe {
             if let Some(stream) = stream {
                 command.args(["-select_streams", stream]);
             }
-            let output = capture(command.arg(absolutize(path)))?;
+            let output = capture(command.arg(absolutize(file)))?;
             let messages = String::from_utf8_lossy(&output.stderr);
-            log::debug!("The end of {path}: {messages}", path = path.display());
+            let path = file.display();
+            if output.status.success() {
+                log::debug!("The end of {path}: {messages}");
+            } else {
+                log::warn!("Could not read all of the end of {path}: {messages}");
+            }
             let found = String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .filter_map(|line| packet_span(line, 0.0))
@@ -1705,11 +1732,10 @@ impl Probe {
                 || output.status.success()
                     && stream.is_some()
                     && found < end - TOLERANCE
-                    && !is_fragmented(path).unwrap_or(false);
+                    && !is_fragmented(file).unwrap_or(false);
             ensure!(
                 !is_cut,
-                "The end of {path} is missing: it should last {end:.1} s. Was it copied completely? To use what is there, first make a new file of it, with: ffmpeg -i CLIP -c copy NEW_CLIP",
-                path = path.display()
+                "The end of {path} is missing: it should last {end:.1} s. Was it copied completely? To use what is there, first make a new file of it, with: ffmpeg -i CLIP -c copy NEW_CLIP"
             );
         }
         Ok(())
@@ -1927,8 +1953,10 @@ pub(crate) fn video_span_from_packets(
 /// Start and end of a packet from a line with its time and its length, which
 /// can be missing.
 fn packet_span(line: &str, usual_length: f64) -> Option<(f64, f64)> {
-    let mut fields = line.split(',').map(str::parse::<f64>);
-    let start = fields.next()?.ok()?;
+    let mut fields = line
+        .split(',')
+        .map(|field| field.parse().ok().filter(|time: &f64| time.is_finite()));
+    let start = fields.next()??;
     Some((start, start + fields.next()?.unwrap_or(usual_length)))
 }
 
@@ -1964,6 +1992,29 @@ mod tests {
     use super::*;
 
     /// The real FFmpeg does not let a test choose where the cut falls.
+    #[test]
+    fn nonsense_in_a_damaged_file_is_not_followed() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let found = |bytes: &[u8]| {
+            std::fs::write(file.path(), bytes)?;
+            is_fragmented(file.path())
+        };
+        assert!(found(b"\0\0\0\x0cfree----\0\0\0\x08moof")?);
+        assert!(found(b"\0\0\0\x01free\0\0\0\0\0\0\0\x10\0\0\0\x08moof")?);
+        // Parts that would be shorter than their own heads.
+        assert!(!found(b"\0\0\0\x04free\0\0\0\x08moof")?);
+        assert!(!found(b"\0\0\0\x04moof")?);
+        // Or longer than the file.
+        assert!(!found(b"\0\0\0\x20moof")?);
+        assert!(!found(b"\0\0\0\x01moof\0\0\0\0\0\0\0\x20")?);
+        assert!(!found(b"\0\0\0\x01free\0\0\0\0\0\0\0\x0f\0\0\0\x08moof")?);
+
+        assert_eq!(packet_span("1.5,0.5", 0.1), Some((1.5, 2.0)));
+        assert_eq!(packet_span("1.5,inf", 0.1), Some((1.5, 1.6)));
+        assert_eq!(packet_span("nan,0.5", 0.1), None);
+        Ok(())
+    }
+
     #[test]
     fn kept_messages_go_on_with_a_whole_line() {
         for (left, kept) in [(0, "reason\n"), (1, "")] {

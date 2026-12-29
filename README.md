@@ -137,8 +137,8 @@ speedy -i input.mp4 -o clean.mp4 --denoise 4 --sharpen 0.6 \
   of an MP4, does not show. A read error during the run stops it.
 - Chapters are left out when the speed changes.
 - A single clip keeps all its sound tracks. If the output format cannot hold
-  them, or not all can be used, Speedy says which are left out. Stitches use the
-  first track of each clip.
+  them, or not all can be used, Speedy says which are left out. If none can be
+  used, the video is silent. Stitches use the first track of each clip.
 - A folder as input means the videos directly in it, without the `._*` files that
   macOS leaves on some drives.
 - `--stabilize` keeps intermediate files in high quality, often larger than the
@@ -201,7 +201,7 @@ nix develop -c ./result/bin/speedy -i DJI_0001.MP4 -o hdr.mp4 \
 `nix develop` provides Rust, FFmpeg with OpenColorIO, and the Git hooks that
 check formatting and clippy. Before a pull request, read the
 [conventions](CONVENTIONS.md), and run `cargo fmt --check`,
-`cargo clippy --workspace -- -D warnings` and `cargo test --workspace` in it.
+`cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` in it.
 
 The command is in [`speedy-cli/`](speedy-cli/src/main.rs), DJI's LUTs are in
 [`luts/`](luts), and the library in [`speedy-core/`](speedy-core/src/lib.rs)

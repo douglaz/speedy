@@ -10,9 +10,9 @@ Two commits are modelled:
 
 **The last four modules also state requirements for a Rust "v2" pass.** Theorems named `rust_*` are
 about models of `5630049`. Theorems named `v2_*` are about a design, not about any code. The Rust was
-changed for findings 7 and 16 to 19 after `5630049`, and Rust tests cover the changes, but the new
-code has not been modelled or read against the `v2_*` theorems. The table therefore says "Changed,
-not proved" for them. See "Requirements for v2".
+changed for findings 7, 12 to 14 and 16 to 19 after `5630049`, and Rust tests cover the changes, but
+the new code has not been modelled or read against the `v2_*` theorems. The table therefore says
+"Changed, not proved" for them. See "Requirements for v2".
 
 `vp.rs` is `speedy-core/src/video_processor.rs`, `fw.rs` is `speedy-core/src/ffmpeg_wrapper.rs`.
 Line numbers are from the fixed commit unless a line says "base".
@@ -36,9 +36,9 @@ mechanically. The Rust tests of the fixed commit were read, not run, for this au
 | 9 | P2 | Relative input names containing `:` are rejected | **Closed** | `fixed_input_name_is_not_a_url` |
 | 10 | P2 | `FFmpegCommand::speed` never returns for speeds ≤ 0 or infinity | **Closed** | `fixed_speed_always_terminates` |
 | 11 | P2 | Stabilising one clip drops its audio without a warning | **Closed** | `fixed_dropped_audio_iff_warned` |
-| 12 | P2 | The progress bar is wrong by the speed factor | Open | `rust_progress_ratio_at_end` |
-| 13 | P3 | `--curves` text goes into the filtergraph unquoted | Open | `curves_injects_hflip` |
-| 14 | P3 | `filter_quote` loses spaces at the ends of a file name | Open | `filterQuote_edge_space_lost` |
+| 12 | P2 | The progress bar is wrong by the speed factor | Changed, not proved | `rust_progress_ratio_at_end` |
+| 13 | P3 | `--curves` text goes into the filtergraph unquoted | Changed, not proved | `curves_injects_hflip` |
+| 14 | P3 | `filter_quote` loses spaces at the ends of a file name | Changed, not proved | `filterQuote_edge_space_lost` |
 | 15 | P3 | Stitch-and-stabilise can be up to one frame per clip longer or shorter | Open | `per_segment_resample_drift` |
 | 16 | P1 | New, by reading: the built-in LUT cache falls back to a shared, predictable directory | Changed, not proved | `rust_planted_link_clobbers_user_file`, `rust_checked_lut_is_swapped_before_ffmpeg_reads` |
 | 17 | P1* | FFmpeg reads speedy's standard input; a `q` there truncates the output, with exit status 0 | Changed, not proved | `rust_stdin_q_truncates_silently` |
@@ -140,8 +140,8 @@ sound and the route drops it.
 
 ## Findings not closed
 
-All of this describes `5630049`. Findings 12 to 15 are still open. The Rust has changed since
-for 7 and 16 to 19.
+All of this describes `5630049`. Finding 15 is still open. The Rust has changed since for the
+others.
 
 - **7 (P2).** `setpts=PTS/r` scales the video's start time; `atempo` keeps the audio's (`fw.rs:224`,
   `:237-246`). Audio that starts `o` seconds after video stays off by `o * (1 - 1/r)` for the whole
@@ -316,7 +316,7 @@ What the design needs, or does not give:
 | Output duration is `sum(duration / speed)` | Holds, up to one frame of rounding (finding 15 when stabilising) |
 | Audio and video stay in sync | Holds for one clip whose streams start together (finding 7); changed since, not proved |
 | Common canvas never upscales | Holds (`target_never_upscales`) |
-| A value cannot add a filter | Holds for LUT names and `--selective-color`; not for `--curves` (finding 13) |
+| A value cannot add a filter | Holds for LUT names and `--selective-color`; not for `--curves` (finding 13); changed since, not proved |
 | Output never overwrites an input | Holds for regular files, under `Quiet` |
 | Exit status 0 means the whole clip was encoded | Fails (finding 17); changed since, not proved |
 | At most one rate-control mode, the one asked for | Fails (finding 18); changed since, not proved |
@@ -352,7 +352,8 @@ What the design needs, or does not give:
 
 ## Build
 
-Lean 4.37.1, no dependencies. From `formal/`: `lake build`. `SpeedyFormal/AxiomAudit.lean` fails the
+Lean 4.37.1, no dependencies. From `formal/`: `lake build --wfail`, as CI does for every change of
+this folder. `SpeedyFormal/AxiomAudit.lean` fails the
 build if
 
 - a declaration in a `SpeedyFormal.*` module it imports, directly or not, uses an axiom other than

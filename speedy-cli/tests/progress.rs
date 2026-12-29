@@ -11,8 +11,8 @@ use std::thread;
 use anyhow::{Result, anyhow, ensure};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
-/// Has FFmpeg write no faster than the video plays.
-const PACED: &str = "--codec mpeg4 --curves preset=none,realtime";
+/// With the stand-in of [`assert_honest_bar`], FFmpeg writes no faster than the video plays.
+const PACED: &str = "--codec mpeg4 --curves preset=none";
 
 /// Run speedy on `clip.mp4`, 16 s long, with a terminal as its standard error.
 /// Returns whether it succeeded and what it wrote there, drawing by drawing.
@@ -52,6 +52,17 @@ fn on_terminal(dir: &Path, args: &str, path: &str) -> Result<(bool, Vec<String>)
     Ok((status.success(), drawings))
 }
 
+/// Put a program that runs `script` before the real FFmpeg, and return the `PATH`.
+fn stand_in(dir: &Path, script: &str) -> Result<String> {
+    let path = std::env::var("PATH")?;
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin)?;
+    let script = format!("#!/usr/bin/env bash\n{script}\nPATH='{path}'\nexec ffmpeg \"$@\"\n");
+    std::fs::write(bin.join("ffmpeg"), script)?;
+    std::fs::set_permissions(bin.join("ffmpeg"), PermissionsExt::from_mode(0o755))?;
+    Ok(format!("{bin}:{path}", bin = bin.display()))
+}
+
 /// The percentages of the bar, each once.
 fn percents(drawings: &[String]) -> Vec<u32> {
     let mut percents: Vec<_> = drawings
@@ -66,7 +77,9 @@ fn percents(drawings: &[String]) -> Vec<u32> {
 fn assert_honest_bar(args: &str, steps: &[&str]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let line = format!("-o out.mp4 {PACED} {args}");
-    let (success, drawings) = on_terminal(dir.path(), &line, &std::env::var("PATH")?)?;
+    let paced = r#"set -- "${@/curves=preset=none/curves=preset=none,realtime}""#;
+    let path = stand_in(dir.path(), paced)?;
+    let (success, drawings) = on_terminal(dir.path(), &line, &path)?;
     ensure!(success, "{args}: {drawings:#?}");
     let percents = percents(&drawings);
     assert!(percents.is_sorted(), "{args}: {percents:?}");
@@ -120,13 +133,7 @@ fn the_bar_covers_the_join_of_stabilized_clips() -> Result<()> {
 
 /// Run with a stand-in that runs `hook` before each FFmpeg that writes a file.
 fn hooked(dir: &Path, hook: &str, args: &str) -> Result<(bool, Vec<String>)> {
-    let path = std::env::var("PATH")?;
-    let script =
-        format!("#!/bin/sh\n[ \"$1\" = -y ] && {{ {hook}; }}\nPATH='{path}'\nexec ffmpeg \"$@\"\n");
-    std::fs::create_dir(dir.join("bin"))?;
-    std::fs::write(dir.join("bin/ffmpeg"), script)?;
-    std::fs::set_permissions(dir.join("bin/ffmpeg"), PermissionsExt::from_mode(0o755))?;
-    let path = format!("{bin}:{path}", bin = dir.join("bin").display());
+    let path = stand_in(dir, &format!("[ \"$1\" = -y ] && {{ {hook}; }}"))?;
     on_terminal(dir, args, &path)
 }
 

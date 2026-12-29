@@ -6,9 +6,9 @@ use tempfile::TempDir;
 
 use crate::color::{self, HdrGrade, SourceYuv};
 use crate::ffmpeg_wrapper::{
-    AddedSound, Probe, StitchAudio, absolutize, count_packets, ensure_not_interrupted,
-    first_picture, first_sound, is_no_verdict, map_film, probe, rate_value, sound_end,
-    video_span_from_packets,
+    AddedSound, Probe, SPEEDS, SPEEDS_HELP, StitchAudio, absolutize, capture, count_packets,
+    ensure_not_interrupted, first_picture, first_sound, is_no_verdict, map_film, probe, rate_value,
+    sound_end, tool, video_span_from_packets,
 };
 use crate::progress::Bar;
 use crate::stabilize::{self, VidstabParams};
@@ -341,6 +341,17 @@ impl VideoProcessor {
     /// Rec.709 image is refused rather than silently applied to the wrong
     /// signal.
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            SPEEDS.contains(&self.speed_multiplier),
+            "Invalid speed {speed:?}; {SPEEDS_HELP}",
+            speed = self.speed_multiplier
+        );
+        if let Some(frames) = self.stabilize_smoothing {
+            ensure!(
+                frames <= 1000,
+                "Invalid --stabilize-smoothing {frames}; must be 1000 or less"
+            );
+        }
         if let Some(fps) = &self.output_fps {
             ensure!(
                 self.speed_multiplier != 1.0,
@@ -362,6 +373,12 @@ impl VideoProcessor {
             );
             if let Some(spec) = &self.selective_color {
                 validate_selective_color(spec)?;
+            }
+            if let Some(spec) = &self.curves {
+                ensure!(
+                    is_one_filter(spec),
+                    "Malformed --curves {spec:?}; expected e.g. \"preset=lighter\" or \"red='0/0 0.5/0.6 1/1'\""
+                );
             }
             if let Some(spec) = &self.color_balance {
                 ensure!(
@@ -546,7 +563,7 @@ impl VideoProcessor {
         let Some(lut_path) = self.profile_lut_path() else {
             return Ok(None);
         };
-        if lut_path.exists() {
+        if lut_path.is_file() {
             return Ok(Some(ProfileLut {
                 path: lut_path,
                 _temp: None,
@@ -601,10 +618,6 @@ impl VideoProcessor {
             anyhow::bail!("No input files provided");
         }
 
-        // Reject a speed that would produce garbage or hang: setpts=inf and an
-        // infinite atempo chaining loop for 0 / negative / non-finite speeds.
-        validate_speed(self.speed_multiplier)?;
-
         // Refuse an unsupported configuration before any ffmpeg work.
         self.validate()?;
         let old = self.check_output()?;
@@ -631,6 +644,12 @@ impl VideoProcessor {
             .collect::<Result<Vec<_>>>()?;
         for (path, clip) in self.inputs.iter().zip(&probes) {
             clip.ensure_whole(path)?;
+        }
+        if probes.len() > 1 {
+            // Not a matter of the sound, which is looked at first.
+            let infos: Vec<_> = probes.iter().map(|clip| clip.info.clone()).collect();
+            self.common_dimensions(&infos)?;
+            self.stitch_rate(&probes[0])?;
         }
         let info = &probes[0].info;
         log::info!(
@@ -663,6 +682,7 @@ impl VideoProcessor {
             let sound = probes.iter().any(|clip| clip.info.has_audio);
             let steps = 3 * probes.len() + usize::from(probes.len() > 1) + usize::from(sound);
             let bar = Bar::new(steps)?;
+            self.check_format(&probes, &encoded)?;
             let parts = self.encode_stabilized(&probes, profile_lut, &encoded, &bar)?;
             if let Err(e) = self.add_stabilized_sound(parts, &encoded, &bar) {
                 ensure_not_interrupted()?;
@@ -702,8 +722,8 @@ impl VideoProcessor {
     }
 
     /// The unstabilized route: one ffmpeg command, written to `output`. Sound
-    /// must not stop a stitch: if that is why it fails, it is made without. Nor
-    /// must more than one track stop a single clip: then only one is kept.
+    /// must not stop it: if that is why it fails, a stitch is made without. A single
+    /// clip then keeps the tracks that can be used, or as many as the format takes.
     fn encode(
         &self,
         mut probes: Vec<Probe>,
@@ -711,58 +731,62 @@ impl VideoProcessor {
         output: &Path,
         bar: &Bar,
     ) -> Result<()> {
+        let command = |probes: &[Probe]| self.command(probes, profile_lut, output);
+        let run = |cmd: &FFmpegCommand| cmd.execute(bar.step("Processing"));
         let has_sound = |probes: &[Probe]| probes.iter().any(|clip| clip.info.has_audio);
-        if probes.len() > 1 && has_sound(&probes) {
-            let result = self
-                .prepare_stitch_audio(&mut probes)
-                .and_then(|()| self.command(&probes, profile_lut, output));
-            let error = match result {
-                Ok(_) if !has_sound(&probes) => None,
-                Ok(cmd) => match cmd.execute(bar.step("Processing")) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
+        if probes.len() > 1 {
+            if has_sound(&probes) {
+                let error = match self.prepare_stitch_audio(&mut probes) {
+                    Ok(()) if !has_sound(&probes) => None,
+                    Ok(()) => {
+                        let cmd = command(&probes)?;
+                        let Err(e) = run(&cmd) else { return Ok(()) };
                         ensure_not_interrupted()?;
                         if !cmd.sound_is_to_blame(&e) {
                             return Err(e);
                         }
                         Some(e)
                     }
-                },
-                Err(e) if is_no_verdict(&e) => {
+                    Err(e) if is_no_verdict(&e) => {
+                        ensure_not_interrupted()?;
+                        return Err(e);
+                    }
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = error {
                     ensure_not_interrupted()?;
-                    return Err(e);
+                    log::warn!("Stitching with sound failed; stitching without it: {e:#}");
+                    bar.restart();
+                    probes
+                        .iter_mut()
+                        .for_each(|clip| clip.info.has_audio = false);
+                    return run(&command(&probes)?).with_context(|| {
+                        format!("Stitching failed with sound ({e:#}) and without")
+                    });
                 }
-                Err(e) => Some(e),
-            };
-            if let Some(e) = error {
-                ensure_not_interrupted()?;
-                log::warn!("Stitching with sound failed; stitching without it: {e:#}");
-                bar.restart();
-                probes
-                    .iter_mut()
-                    .for_each(|clip| clip.info.has_audio = false);
-                return self
-                    .command(&probes, profile_lut, output)
-                    .and_then(|cmd| cmd.execute(bar.step("Processing")))
-                    .with_context(|| format!("Stitching failed with sound ({e:#}) and without"));
             }
+            return run(&command(&probes)?);
         }
-        let cmd = self.command(&probes, profile_lut, output)?;
-        let tracks = probes[0].sound_tracks;
-        if probes.len() > 1 || tracks < 2 {
-            return cmd.execute(bar.step("Processing"));
-        }
-        if cmd.is_plain() && !probes[0].is_simple {
+
+        let mut cmd = command(&probes)?;
+        let plain = cmd.is_plain();
+        let count = probes[0].sound_tracks;
+        // Left alone, FFmpeg takes one track, or none for a format without sound.
+        let is_ours = !plain || count > 1 && probes[0].is_simple;
+        if is_ours {
+            cmd = cmd.sound_tracks((0..count).collect());
+        } else if count > 1 {
             log::warn!(
-                "Only one of the {tracks} sound tracks is kept: without an adjustment, FFmpeg chooses what to keep of a file that also has subtitles or more than one picture"
+                "Only one of the {count} sound tracks is kept: without an adjustment, FFmpeg chooses what to keep of a file that also has subtitles or more than one picture"
             );
-            return cmd.execute(bar.step("Processing"));
         }
-        let Err(e) = cmd.execute(bar.step("Processing")) else {
-            // FFmpeg leaves out a track of which it could not decode anything.
+        let Err(mut error) = run(&cmd) else {
+            // FFmpeg leaves out a track of which it could not decode anything, and all
+            // of them if the format has no sound.
             match probe(output).map(|made| made.sound_tracks) {
-                Ok(kept) if kept < tracks => {
-                    log::warn!("Only {kept} of the {tracks} sound tracks had sound to keep");
+                Ok(0) if count > 0 => log::warn!("The output has no sound"),
+                Ok(kept) if is_ours && kept < count => {
+                    log::warn!("Only {kept} of the {count} sound tracks had sound to keep");
                 }
                 _ => {}
             }
@@ -770,41 +794,66 @@ impl VideoProcessor {
         };
         ensure_not_interrupted()?;
         // Without a filter FFmpeg can do with less, such as no picture in a WAV.
-        let retry = cmd.is_plain() && !is_no_verdict(&e) || cmd.sound_is_to_blame(&e);
-        if !retry {
-            return Err(e);
+        let is_to_blame = |cmd: &FFmpegCommand, error: &anyhow::Error| {
+            plain && !is_no_verdict(error) || cmd.sound_is_to_blame(error)
+        };
+        if count == 0 || !is_to_blame(&cmd, &error) {
+            return Err(error);
         }
-        log::warn!("Only one of the {tracks} sound tracks is kept, if any: {e:#}");
-        bar.restart();
-        probes[0].sound_tracks = 1;
-        self.command(&probes, profile_lut, output)?
-            .execute(bar.step("Processing"))
+        let usable = check_sound(&self.inputs[0], &mut probes[0].info, count)?;
+        let usable: Vec<_> = usable.into_iter().map(|(track, _)| track).collect();
+        let base = command(&probes)?;
+        let mut others = Vec::new();
+        if usable.is_empty() {
+            others.push(base.video_only());
+        } else {
+            let unusable: Vec<_> = (0..count).filter(|track| !usable.contains(track)).collect();
+            if is_ours && !unusable.is_empty() {
+                others.push(base.clone().sound_tracks(usable.clone()));
+            }
+            if !plain && usable.len() > 1 {
+                others.push(base.sound_tracks(usable[..1].to_vec()));
+            } else if plain && (is_ours || !unusable.is_empty()) {
+                others.push(base.without_sound_tracks(unusable));
+            }
+        }
+        let last = others.len().saturating_sub(1);
+        for (i, other) in others.into_iter().enumerate() {
+            if i > 0 && !is_to_blame(&cmd, &error) {
+                break;
+            }
+            if i == last && is_ours && !usable.is_empty() && (plain || usable.len() > 1) {
+                log::warn!("Only one of the {count} sound tracks is kept, if any: {error:#}");
+            }
+            cmd = other;
+            bar.restart();
+            let Err(e) = run(&cmd) else { return Ok(()) };
+            error = e;
+            ensure_not_interrupted()?;
+        }
+        Err(error)
     }
 
-    /// The command of [`encode`](Self::encode).
+    /// The command of [`encode`](Self::encode), but for the choice of sound tracks.
     fn command(
         &self,
         probes: &[Probe],
         profile_lut: Option<&Path>,
         output: &Path,
     ) -> Result<FFmpegCommand> {
-        let cmd = self
+        let stitch_fps = match probes {
+            [_] => String::new(),
+            _ => self.stitch_rate(&probes[0])?,
+        };
+        Ok(self
             .plan(&ProbedInputs {
                 infos: probes.iter().map(|clip| clip.info.clone()).collect(),
-                stitch_fps: stitch_rate(&probes[0]),
+                stitch_fps,
                 target_fps: self.target_fps(&probes[0]),
                 profile_lut: profile_lut.map(Path::to_path_buf),
             })?
             .films(probes.iter().map(|clip| clip.film.clone()).collect())
-            .output(output);
-        let [Probe { sound_tracks, .. }] = probes else {
-            return Ok(cmd);
-        };
-        // Left alone, FFmpeg takes one track, or none for a format without sound.
-        if cmd.is_plain() && (*sound_tracks < 2 || !probes[0].is_simple) {
-            return Ok(cmd);
-        }
-        Ok(cmd.sound_tracks(*sound_tracks))
+            .output(output))
     }
 
     /// Complete what the probe says about the sound and the picture of stitched
@@ -840,6 +889,10 @@ impl VideoProcessor {
         ensure!(
             !is_output_temp(path),
             "Output {output} is named like speedy's own temporary files ({OUTPUT_TEMP_PREFIX}*); choose another name"
+        );
+        ensure!(
+            path.extension().is_some_and(|ext| !ext.is_empty()),
+            "Output {output} needs an extension that tells the format, such as .mp4"
         );
         // Their other files would be named after the temporary one.
         let playlist = path
@@ -941,8 +994,6 @@ impl VideoProcessor {
     /// probed inputs. Pure: no file or process is touched, so the argument
     /// vector can be inspected (and is pinned by tests).
     pub fn plan(&self, probed: &ProbedInputs) -> Result<FFmpegCommand> {
-        // `plan` is public: a bad speed must not reach the atempo chaining loop.
-        validate_speed(self.speed_multiplier)?;
         self.validate()?;
         ensure!(
             probed.infos.len() == self.inputs.len() && !self.inputs.is_empty(),
@@ -950,13 +1001,17 @@ impl VideoProcessor {
             inputs = self.inputs.len(),
             infos = probed.infos.len()
         );
+        let stitch_fps = (self.inputs.len() > 1).then_some(&probed.stitch_fps);
+        for rate in stitch_fps.into_iter().chain(&probed.target_fps) {
+            ensure!(rate_value(rate).is_some(), "Invalid frame rate {rate:?}");
+        }
         let info = &probed.infos[0];
         let has_audio = probed.infos.iter().any(|clip| clip.has_audio);
 
         let stitch_plan = if self.inputs.len() > 1 {
             let infos = &probed.infos;
             let total = total_length(infos);
-            let (width, height) = common_dimensions(infos, self.auto_rotate);
+            let (width, height) = self.common_dimensions(infos)?;
             log::info!(
                 "Stitching {} clips ({total:.2}s total) at {width}x{height} into {:?}",
                 self.inputs.len(),
@@ -1125,6 +1180,36 @@ impl VideoProcessor {
         self.output_fps.clone().or_else(real)
     }
 
+    /// The frame rate that stitched clips get: that of the first one. The base rate
+    /// is exact for a constant rate. For a variable one it can be the finest time
+    /// step, such as 1000 a second; then the average is the real rate.
+    fn stitch_rate(&self, clip: &Probe) -> Result<String> {
+        let value = |rate: &Option<String>| rate.as_deref().and_then(rate_value);
+        let variable = matches!(
+            (value(&clip.base_rate), value(&clip.average_rate)),
+            (Some(base), Some(average)) if base > 120.0 && base > 1.5 * average
+        );
+        let base = clip.base_rate.clone().filter(|_| !variable);
+        base.or_else(|| clip.average_rate.clone())
+            .with_context(|| format!("The frame rate of {} is unknown", self.inputs[0].display()))
+    }
+
+    /// The frame stitched clips are fitted to: the smallest width and height across
+    /// them, so nothing is upscaled, but even, as most encoders need it.
+    fn common_dimensions(&self, infos: &[VideoInfo]) -> Result<(u32, u32)> {
+        let mut frame = (u32::MAX, u32::MAX);
+        for (path, info) in self.inputs.iter().zip(infos) {
+            let (width, height) = target_dimensions(info, self.auto_rotate);
+            ensure!(
+                width > 1 && height > 1,
+                "{path} has no picture that can be used",
+                path = path.display()
+            );
+            frame = (frame.0.min(width), frame.1.min(height));
+        }
+        Ok((frame.0 & !1, frame.1 & !1))
+    }
+
     /// Apply the colour/speed/geometry grade — everything except stitch
     /// normalization and stabilization — to a command in a fixed order. Shared
     /// by the single-command path and the per-clip stabilization path.
@@ -1220,6 +1305,44 @@ impl VideoProcessor {
         cmd
     }
 
+    /// Fail now, and not when all clips are analyzed, if ffmpeg cannot write such a
+    /// file with this encoder. The test file goes next to `output`.
+    fn check_format(&self, probes: &[Probe], output: &Path) -> Result<()> {
+        // Some encoders take only certain sizes and rates.
+        let infos: Vec<_> = probes.iter().map(|clip| clip.info.clone()).collect();
+        let common = self.common_dimensions(&infos)?;
+        let (width, height) = match &infos[..] {
+            [info] => target_dimensions(info, self.auto_rotate),
+            _ => common,
+        };
+        let rate = self.target_fps(&probes[0]);
+        let rate = rate.map_or_else(|| self.stitch_rate(&probes[0]), Ok)?;
+        // As the clip itself, it can have odd sides until it is scaled.
+        let black = format!("color=black:s={width}x{height}:r={rate},format=yuv444p");
+        let mut command = tool("ffmpeg");
+        command.args(["-v", "error", "-y", "-f", "lavfi", "-i", &black]);
+        if let Some((width, height)) = self.scale.as_deref().and_then(parse_scale) {
+            command.args(["-vf", &format!("scale={width}:{height}")]);
+        }
+        let codec = self.effective_codec();
+        command.args(["-frames:v", "1", "-c:v", codec]);
+        let format = FFmpegCommand::new("", "").video_codec(codec);
+        command.args(["-pix_fmt", format.output_pixel_format()]);
+        let mut file = output.with_file_name("test");
+        if let Some(extension) = output.extension() {
+            file.set_extension(extension);
+        }
+        let test = capture(command.arg(&file))?;
+        let _ = std::fs::remove_file(&file);
+        ensure!(
+            test.status.success(),
+            "Cannot write {output} with {codec}: {messages}",
+            output = self.output_path.display(),
+            messages = String::from_utf8_lossy(&test.stderr).trim()
+        );
+        Ok(())
+    }
+
     /// Stabilize with two-pass `vidstab`. When stitching, each clip is graded
     /// and stabilized independently before concatenation, so smoothing never
     /// crosses a cut (no artificial pan at boundaries). Motion is detected on a
@@ -1266,9 +1389,12 @@ impl VideoProcessor {
             tracks = check_sound(path, info, clip.sound_tracks.min(count))?;
         }
         let stitch = (infos.len() > 1).then(|| {
-            let size = common_dimensions(&infos, self.auto_rotate);
-            (size, stitch_rate(&probes[0]))
+            anyhow::Ok((
+                self.common_dimensions(&infos)?,
+                self.stitch_rate(&probes[0])?,
+            ))
         });
+        let stitch = stitch.transpose()?;
         let mut segments = Vec::with_capacity(infos.len());
         let mut streams = Vec::with_capacity(infos.len());
         let total = infos.len();
@@ -1533,20 +1659,6 @@ fn total_length(infos: &[VideoInfo]) -> f64 {
     }
 }
 
-/// The frame rate that stitched clips get: that of the first one. The base rate
-/// is exact for a constant rate. For a variable one it can be the finest time
-/// step, such as 1000 a second; then the average is the real rate.
-fn stitch_rate(clip: &Probe) -> String {
-    let value = |rate: &Option<String>| rate.as_deref().and_then(rate_value);
-    let variable = matches!(
-        (value(&clip.base_rate), value(&clip.average_rate)),
-        (Some(base), Some(average)) if base > 120.0 && base > 1.5 * average
-    );
-    let base = clip.base_rate.clone().filter(|_| !variable);
-    base.or_else(|| clip.average_rate.clone())
-        .unwrap_or_else(|| "0".to_string())
-}
-
 /// The rate control of the graded clip that is then stabilized: high quality, so
 /// that the extra encode does not visibly degrade the grade. An encoder without
 /// a CRF gets the bitrate that was asked for.
@@ -1675,14 +1787,20 @@ fn remove_acl(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Validate a speed multiplier. `1.0` (no-op) is fine; otherwise it must be
-/// finite and positive, or `setpts` becomes inf/NaN and the audio `atempo`
-/// chaining loop can spin forever.
-fn validate_speed(multiplier: f64) -> Result<()> {
-    if multiplier != 1.0 && (!multiplier.is_finite() || multiplier <= 0.0) {
-        anyhow::bail!("Invalid speed {multiplier}; must be a positive, finite number");
+/// Whether ffmpeg reads `options` as those of one filter: with nothing outside of
+/// quotes that ends it, and no quote left open. What they say is for ffmpeg to check.
+fn is_one_filter(options: &str) -> bool {
+    let mut quoted = false;
+    let mut chars = options.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted && chars.next().is_none() => return false,
+            ',' | ';' | '[' | ']' if !quoted => return false,
+            _ => {}
+        }
     }
-    Ok(())
+    !quoted
 }
 
 /// Check a `--selective-color` spec: comma-separated `range=c:m:y:k` entries,
@@ -1752,17 +1870,6 @@ fn target_dimensions(info: &crate::VideoInfo, auto_rotate: bool) -> (u32, u32) {
     } else {
         (info.width, info.height)
     }
-}
-
-/// The frame stitched clips are fitted to: the smallest width and height across
-/// them, so nothing is upscaled.
-fn common_dimensions(infos: &[VideoInfo], auto_rotate: bool) -> (u32, u32) {
-    infos
-        .iter()
-        .map(|i| target_dimensions(i, auto_rotate))
-        .fold((u32::MAX, u32::MAX), |(aw, ah), (w, h)| {
-            (aw.min(w), ah.min(h))
-        })
 }
 
 #[cfg(test)]
@@ -1939,7 +2046,24 @@ mod tests {
     #[test]
     fn values_without_effect_or_out_of_range_are_refused() {
         type Set = fn(VideoProcessor) -> VideoProcessor;
-        let cases: [(&str, Set, Set); 9] = [
+        let cases: [(&str, Set, Set); 14] = [
+            ("speed", |p| p.speed(0.001), |p| p.speed(0.000_9)),
+            ("speed", |p| p.speed(100_000.0), |p| p.speed(f64::INFINITY)),
+            (
+                "--stabilize-smoothing",
+                |p| p.stabilize_smoothing(1000),
+                |p| p.stabilize_smoothing(1001),
+            ),
+            (
+                "--curves",
+                |p| p.curves("b='0/0 0.5/0.58 1/1':r='0/0 1/1'"),
+                |p| p.curves("preset=lighter,hflip"),
+            ),
+            (
+                "--curves",
+                |p| p.curves("lighter"),
+                |p| p.curves("r='0/0 1/1"),
+            ),
             (
                 "--output-fps",
                 |p| p.speed(2.0).output_fps("30000/1001"),
@@ -1980,6 +2104,7 @@ mod tests {
 
     #[test]
     fn stitch_rate_is_the_real_one() {
+        let processor = VideoProcessor::new("in.mp4", "out.mp4");
         for (base, average, expected) in [
             // A variable rate, whose base rate is only its finest time step.
             (Some("1000/1"), Some("30/1"), "30/1"),
@@ -1989,13 +2114,16 @@ mod tests {
             (Some("60000/1001"), Some("59950/1001"), "60000/1001"),
             (Some("60/1"), None, "60/1"),
             (None, Some("30/1"), "30/1"),
+            (None, None, "unknown"),
         ] {
             let clip = Probe {
                 base_rate: base.map(str::to_string),
                 average_rate: average.map(str::to_string),
                 ..clip()
             };
-            assert_eq!(stitch_rate(&clip), expected, "{base:?}, {average:?}");
+            let rate = processor.stitch_rate(&clip);
+            let rate = rate.unwrap_or("unknown".to_string());
+            assert_eq!(rate, expected, "{base:?}, {average:?}");
         }
     }
 
@@ -2059,13 +2187,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_speed_accepts_positive_finite_rejects_bad() {
-        for ok in [1.0, 2.0, 0.5, 10.0] {
-            assert!(validate_speed(ok).is_ok(), "{ok} should be ok");
-        }
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(validate_speed(bad).is_err(), "{bad} should be rejected");
-        }
+    fn stitched_clips_get_an_even_frame_and_need_a_picture() -> Result<()> {
+        let plan = |clip: VideoInfo| {
+            VideoProcessor::new_multi(vec!["a.mp4".into(), "b.mp4".into()], "out.mp4")
+                .plan(&probed(vec![info(161, 91, 0), clip]))
+        };
+        let graph = graph_of(&plan(info(163, 95, 0))?);
+        assert!(graph.contains("pad=160:90:"), "{graph}");
+        let error = plan(info(0, 0, 0)).expect_err("no picture").to_string();
+        assert!(error.contains("b.mp4"), "{error}");
+        Ok(())
     }
 
     #[test]
