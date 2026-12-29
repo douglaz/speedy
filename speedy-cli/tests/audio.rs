@@ -285,8 +285,12 @@ fn single_clip_keeps_all_its_sound_tracks() -> Result<()> {
         ("two.mkv", "--speed 0.5", 2),
         ("two.mkv", "--contrast 1.1", 2),
         ("two.mkv", "--codec h264", 2),
-        ("three.mkv", "--speed 2", 1),
-        ("three.mkv", "--codec h264", 1),
+        ("three.mkv", "--speed 2", 2),
+        ("three.mkv", "--codec h264", 2),
+        ("last.mkv", "--speed 2", 2),
+        ("last.mkv", "--codec h264", 2),
+        ("none.mkv", "--speed 2", 0),
+        ("none.mkv", "--codec h264", 0),
     ])
 }
 
@@ -299,8 +303,9 @@ fn stabilized_clip_keeps_all_its_sound_tracks() -> Result<()> {
     ])
 }
 
-/// Two microphones, each with a start and a pitch of its own. The third track, if
-/// there is one, is of a kind that FFmpeg does not know.
+/// Two microphones, each with a start and a pitch of its own. `three.mkv` has one
+/// more track after those, of a kind that FFmpeg does not know, `last.mkv` has it
+/// before them, and `none.mkv` has no other.
 fn assert_tracks(cases: &[(&str, &str, usize)]) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
@@ -313,7 +318,16 @@ fn assert_tracks(cases: &[(&str, &str, usize)]) -> Result<()> {
         dir,
         "-v error -copyts -i two.mkv -map 0 -map 0:a:0 -c copy -c:a:2 flac three.mkv",
     )?;
-    patch(dir, "three.mkv", b"A_FLAC", b"A_NONE")?;
+    for (name, maps) in [("last", "-map 0:a:0 -map 0:a"), ("none", "-map 0:a:0")] {
+        let args = "-c copy -c:a:0 flac";
+        ffmpeg(
+            dir,
+            &format!("-v error -copyts -i two.mkv -map 0:v {maps} {args} {name}.mkv"),
+        )?;
+    }
+    for name in ["three.mkv", "last.mkv", "none.mkv"] {
+        patch(dir, name, b"A_FLAC", b"A_NONE")?;
+    }
     for &(input, route, tracks) in cases {
         println!("{input} {route}");
         encode(dir, &[input], &words(route))?;
@@ -370,8 +384,8 @@ fn sound_tracks_that_are_left_out_are_named() -> Result<()> {
             "--quality 23",
             "Only the first sound track of each",
         ),
-        // FFmpeg 6.1 just leaves that track out. Later ones fail.
-        ("empty.mkv", "--speed 2", " of the 2 sound tracks"),
+        // FFmpeg 6.1 just leaves that track out. Later ones fail, and speedy finds it.
+        ("empty.mkv", "--speed 2", " sound track"),
         ("broken.mkv", "--speed 2", "Only one of the 2 sound tracks"),
         ("broken.mkv", "--stabilize", "Only sound track 1 is kept"),
     ] {
@@ -390,14 +404,38 @@ fn sound_tracks_that_are_left_out_are_named() -> Result<()> {
         assert_eq!(tracks, 2 - usize::from(left_out), "{inputs} {route}: {log}");
         assert_eq!(flashes(dir, "out.mp4")?.len(), inputs.split(' ').count());
     }
-    // A format without sound, and one without a picture.
+    // A format without sound, and one without a picture. Then subtitles next to a
+    // track that FFmpeg cannot decode, but would choose for its two channels.
+    let speedy = |args: &str| -> Result<String> {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_speedy"));
+        let run = run.current_dir(dir).args(words(args)).output()?;
+        let log = String::from_utf8_lossy(&run.stderr).into_owned();
+        ensure!(run.status.success(), "{args}: {log}");
+        Ok(log)
+    };
     ffmpeg(dir, "-v error -i in.mov -map 0 -map 0:a -c copy two.mkv")?;
-    for input in ["in.mov", "two.mkv"] {
-        for out in ["out.h264", "out.wav"] {
-            let args = ["-i", input, "-o", out];
-            output(dir, env!("CARGO_BIN_EXE_speedy"), &args)?;
-        }
+    for (name, inputs) in [
+        ("bad.mkv", "-i in.mov -map 0 -map 0:a"),
+        ("text.mkv", "-i in.mov -i in.srt -map 0 -map 0:a -map 1"),
+    ] {
+        ffmpeg(
+            dir,
+            &format!("-v error {inputs} -c copy -c:a:1 flac -ac:a:1 2 {name}"),
+        )?;
+        patch(dir, name, b"A_FLAC", b"A_NONE")?;
     }
+    for input in ["in.mov", "two.mkv", "bad.mkv"] {
+        let log = speedy(&format!("-i {input} -o out.h264"))?;
+        assert!(log.contains("WARN"), "{input}: {log}");
+        speedy(&format!("-i {input} -o out.wav"))?;
+        assert_eq!(audio_tracks(dir, "out.wav")?.lines().count(), 1, "{input}");
+    }
+    let log = speedy("-i text.mkv -o out.mkv")?;
+    assert!(log.contains("Cannot use sound track 2"), "{log}");
+    let kinds = "-v error -show_entries stream=codec_type -of csv=p=0 out.mkv";
+    let kinds = String::from_utf8(output(dir, "ffprobe", &words(kinds))?)?;
+    let kinds: Vec<_> = kinds.split_whitespace().collect();
+    assert_eq!(kinds, ["video", "audio", "subtitle"], "{log}");
     Ok(())
 }
 

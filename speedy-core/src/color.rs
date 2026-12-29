@@ -204,8 +204,14 @@ pub struct HdrGrade<'a> {
 /// `ocio://` URIs carry a `:`, and OCIO names carry spaces and parentheses.
 pub fn filter_quote(value: &str) -> String {
     let mut out = String::from("'");
-    for c in value.chars() {
+    let end = value.chars().count().saturating_sub(1);
+    for (i, c) in value.chars().enumerate() {
         match c {
+            // The option parser drops space around a value.
+            ' ' | '\t' | '\n' | '\r' if i == 0 || i == end => {
+                out.push('\\');
+                out.push(c);
+            }
             // Inside graph-level quotes a backslash is literal, so this is the
             // option-level escape.
             '\\' | ':' => {
@@ -446,6 +452,7 @@ mod tests {
         );
         assert_eq!(filter_quote(r"a\b"), r"'a\\b'");
         assert_eq!(filter_quote("it's, ok"), r"'it\'\''s, ok'");
+        assert_eq!(filter_quote(" a b "), r"'\ a b\ '");
     }
 
     #[test]

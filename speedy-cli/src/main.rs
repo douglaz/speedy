@@ -36,7 +36,7 @@ struct Args {
     #[arg(long, value_name = "PRESET")]
     preset: Option<String>,
 
-    /// Speed multiplier (e.g., 2.0 for 2x speed)
+    /// Speed multiplier (e.g., 2.0 for 2x speed; 0.001 to 100000)
     #[arg(short, long, default_value = "1.0")]
     speed: f64,
 
@@ -126,7 +126,7 @@ struct Args {
     #[arg(long, conflicts_with = "stabilize")]
     no_stabilize: bool,
 
-    /// Stabilization smoothing window in frames (higher = glassier glide)
+    /// Stabilization smoothing window in frames (up to 1000; higher = glassier glide)
     #[arg(long, value_name = "FRAMES")]
     stabilize_smoothing: Option<u32>,
 
@@ -519,7 +519,7 @@ fn resolve_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 // A clip must not be missing from a stitch without a word.
                 let data = std::fs::metadata(&file)
                     .with_context(|| format!("Cannot use {file}", file = file.display()))?;
-                if !data.is_dir() {
+                if data.is_file() {
                     dir_files.push(file);
                 }
             }

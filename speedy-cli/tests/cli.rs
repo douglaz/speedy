@@ -125,6 +125,7 @@ fn names_with_ffmpeg_syntax_are_taken_literally() -> Result<()> {
         ("b.mp4", "x:y.cube"),
         ("b.mp4", "it's.cube"),
         ("b.mp4", r"a\b.cube"),
+        ("b.mp4", " spaced.cube"),
     ] {
         std::fs::write(dir.join(lut), &cube)?;
         // The speed change makes speedy probe the frame rate as well.
@@ -246,6 +247,45 @@ fn missing_vid_stab_is_found_before_any_encode() -> Result<()> {
     assert!(!run.status.success(), "{log}");
     assert!(log.contains("vid.stab"), "{log}");
     assert!(!encodes.exists(), "{log}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unusable_output_format_is_found_before_any_encode() -> Result<()> {
+    let dir = clips()?;
+    let encodes = dir.path().join("encodes");
+    let hook = format!("case \"$*\" in -y*) echo >>'{}';; esac", encodes.display());
+    // No format, an unknown one, and one that does not take H.264.
+    for (output, message) in [
+        ("out", "Output out needs an extension"),
+        ("out.foo", "Cannot write out.foo with libx264"),
+        ("out.webm", "Cannot write out.webm with libx264"),
+    ] {
+        let run = hooked(dir.path(), &hook)?
+            .args(["-i", "a.mp4", "-o", output, "--stabilize"])
+            .output()?;
+        let log = stderr(&run);
+        assert!(!run.status.success(), "{log}");
+        assert!(log.contains(message), "{log}");
+        assert!(!encodes.exists(), "{log}");
+    }
+    // H.265 does not take the size of the first clip, nor H.264 that of the other,
+    // but they take that of the output.
+    for (size, args) in [
+        ("8:8", "--codec h265 --scale 160:96"),
+        ("161:90,format=yuv444p", "--scale 158:-1"),
+    ] {
+        let made = Command::new("ffmpeg")
+            .current_dir(&dir)
+            .args(["-v", "error", "-y", "-i", "a.mp4", "-vf"])
+            .args([&format!("scale={size}"), "odd.mp4"])
+            .status()?;
+        ensure!(made.success());
+        let args = format!("-i odd.mp4 -o scaled.mp4 --stabilize {args}");
+        let run = speedy(dir.path(), &args.split(' ').collect::<Vec<_>>())?;
+        assert!(run.status.success(), "{args}: {}", stderr(&run));
+    }
     Ok(())
 }
 
