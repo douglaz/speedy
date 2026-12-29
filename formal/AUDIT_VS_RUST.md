@@ -352,11 +352,12 @@ What the design needs, or does not give:
 
 ## Build
 
-Lean 4.35.0, no dependencies. From `formal/`: `lake build`. `SpeedyFormal/AxiomAudit.lean` fails the
+Lean 4.37.1, no dependencies. From `formal/`: `lake build`. `SpeedyFormal/AxiomAudit.lean` fails the
 build if
 
 - a declaration in a `SpeedyFormal.*` module it imports, directly or not, uses an axiom other than
-  `propext`, `Classical.choice` and `Quot.sound`, or is `unsafe` or `partial`;
+  `propext`, `Classical.choice` and `Quot.sound`, or is `unsafe` or `partial`, except for the `unsafe`
+  twins that the compiler makes of recursive functions and of `T.ctorIdx`;
 - those modules are not exactly the ones in its list `expected`;
 - a theorem named in its lists `openDefects` and `v2Targets` is missing.
 

@@ -26,7 +26,9 @@ theorem of this package with no other axiom.
 
 The compiler emits an `unsafe` twin `f._unsafe_rec` for each recursive `f`. The kernel does not let
 a theorem mention an unsafe constant, so only the `unsafe` test skips these names; their axioms are
-still collected.
+still collected. Since Lean 4.36 it also emits an `unsafe` twin `T.ctorIdx._impl` for many inductive
+types `T`, which reads the constructor's number from memory with `getObjTagNat`. It is skipped in the
+same way, only if that call on its last argument is all it does.
 -/
 
 open Lean Elab Command
@@ -48,6 +50,13 @@ def isCompilerAux : Name → Bool
   | .str _ s => s == "_unsafe_rec"
   | _ => false
 
+def isCtorIdxImpl (env : Environment) (info : ConstantInfo) : Bool :=
+  match info.name, info with
+  | .str (.str t "ctorIdx") "_impl", .defnInfo d =>
+    (env.find? t matches some (.inductInfo _)) &&
+      (d.value.getLambdaBody matches .app (.app (.const `getObjTagNat _) _) (.bvar 0))
+  | _, _ => false
+
 elab "#audit_package" : command => do
   let env ← getEnv
   let mut decls : Nat := 0
@@ -61,7 +70,8 @@ elab "#audit_package" : command => do
       let some info := env.find? name | continue
       decls := decls + 1
       if info.isTheorem then thms := thms + 1
-      if (info.isUnsafe || info.isPartial) && !isCompilerAux name then bad := bad.push m!"{name}: unsafe or partial"
+      if (info.isUnsafe || info.isPartial) && !isCompilerAux name && !isCtorIdxImpl env info then
+        bad := bad.push m!"{name}: unsafe or partial"
       let forbidden := (← collectAxioms name).filter fun a => !allowed.contains a
       unless forbidden.isEmpty do bad := bad.push m!"{name}: {forbidden.toList}"
   unless mods.length = expected.length && expected.all mods.contains do
